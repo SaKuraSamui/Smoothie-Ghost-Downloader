@@ -4,7 +4,7 @@
 
 # Smoothie Ghost Downloader
 
-适用于 [Ghost Downloader 3](https://github.com/XiaoYouChR/Ghost-Downloader-3) 的 **60–240 Hz 自适应垂直同步与丝滑界面引擎** 功能包（`vsync_scroll_pack`）
+适用于 [Ghost Downloader 3](https://github.com/XiaoYouChR/Ghost-Downloader-3) 的 **60–360 Hz 跨平台自适应垂直同步与丝滑界面引擎** 功能包（`vsync_scroll_pack`）
 
 <p>
 <a href="https://github.com/SaKuraSamui/Smoothie-Ghost-Downloader/stargazers"><img src="https://m3-markdown-badges.vercel.app/stars/1/2/SaKuraSamui/Smoothie-Ghost-Downloader" alt="GitHub Stars" height="30" /></a>
@@ -18,7 +18,7 @@
 
 <br />
 
-<img src="docs/images/smoothie-banner.png" alt="Smoothie Ghost Downloader v2.9.0 滚动与切页流畅度对比" width="100%" />
+<img src="docs/images/smoothie-banner.png" alt="Smoothie Ghost Downloader v2.9.5 滚动与切页流畅度对比" width="100%" />
 
 </div>
 
@@ -27,17 +27,17 @@
 
 ## 功能
 
-* **60–240 Hz 全链路垂直同步**：接管下载任务列表、设置页滚动区、设置左侧分组导航列表以及主界面侧栏页面切换动画，自动跟随当前显示器刷新率（支持多显示器窗口跨屏拖拽实时同步），并内置双显卡 / VRR / 远程桌面防空转保护。
-* **万级任务零卡顿滚动**：滚动与拖动滚动条期间不再反复创建销毁任务卡片控件，结合滚动方向预测提前预烘下一视口区域，配合端到端帧预算自适应调度，在 10,000 条真实任务下拖动滚动条帧率由 **6.8 FPS 提升至 160 FPS（23.5×）**。
-* **原生 1:1 零漂移还原**：动态采样实卡布局参数，兼容自定义字体、125% / 150% / 175% / 200% 分数缩放以及 Fluent / MD3 主题，完整保留所有扩展功能包卡片格式、文件图标、状态提示与 `12×12` 顶角圆角，静止与滚动切换无感衔接。
+* **60–360 Hz 跨平台全链路垂直同步**：接管下载任务列表、设置页滚动区、设置左侧分组导航列表以及主界面侧栏页面切换动画，按窗口独立跟踪多显示器刷新率（支持跨屏拖拽实时同步）；Windows 内置双显卡 / VRR / 远程桌面防空转保护，macOS 针对 60/120 Hz ProMotion、低电量模式与外接高刷显示器专项调优，Linux 分别针对 Wayland 合成器同步与 X11 零漂移调度适配。
+* **万级任务零卡顿滚动与原生触控板支持**：滚动与拖动滚动条期间不再反复创建销毁任务卡片控件，结合滚动方向预测提前预烘下一视口区域，配合端到端帧预算自适应调度，在 10,000 条真实任务下拖动滚动条帧率由 **6.8 FPS 提升至 160 FPS（23.5×）**；macOS 与 Linux 触控板支持原生 1:1 跟手滚动，传统鼠标滚轮保持高刷丝滑曲线。
+* **原生 1:1 零漂移还原**：动态采样实卡布局参数，兼容自定义字体、125% / 150% / 175% / 200% 及 Linux 分数缩放、Fluent / MD3 主题以及 macOS / Linux 透明模糊背景，完整保留所有扩展功能包卡片格式、文件图标、状态提示与 `12×12` 顶角圆角，静止与滚动切换无感衔接。
 * **轻量内存与零常驻开销**：仅在视口附近维护轻量动态瓦片环，万级任务滚动峰值内存约 **14.9 MiB**，停止滚动后自动清空释放；页面切换快照动画结束后立即销毁，待机 **0 MiB** 常驻占用与 **0% 空闲 CPU**。
-* **单文件零第三方依赖**：仅包含 `manifest.toml` 与单文件 `pack.py`（1,379 行），不修改 Ghost Downloader 3 原版核心代码，卸载或禁用后立即完整恢复原生行为。
+* **单文件零第三方依赖**：仅包含 `manifest.toml` 与单文件 `pack.py`（2,384 行），不修改 Ghost Downloader 3 原版核心代码，卸载或禁用后立即完整恢复原生行为。
 
 ## 实测对比
 
 测试环境：Windows 11，160 Hz 显示器（`6.25 ms` 帧预算），`175%` DPI 缩放，`1100×750` 视口，10,000 条真实任务。
 
-| 场景 | 原版 GD3 | Smoothie v2.9.0 | 提升效果 |
+| 场景 | 原版 GD3 | Smoothie v2.9.5 | 提升效果 |
 | :--- | :--- | :--- | :--- |
 | 滚动条快速拖动 | `6.8 FPS`（最高卡顿 `199.1 ms`） | **`160 FPS`**（0 建卡） | **23.5×** |
 | P95 帧间隔稳定性 | `161.1 ms` | **`5.99 ms`** | **缩减 26.9×** |
@@ -53,7 +53,7 @@
 
 ### 方式一：下载 Release 压缩包安装（推荐）
 
-1. 前往 [Releases](https://github.com/SaKuraSamui/Smoothie-Ghost-Downloader/releases) 下载最新版 `vsync_scroll_pack-2.9.0.zip`。
+1. 前往 [Releases](https://github.com/SaKuraSamui/Smoothie-Ghost-Downloader/releases) 下载最新版 `vsync_scroll_pack-2.9.5.zip`。
 2. 解压至 Ghost Downloader 3 的功能包目录：
    * **Windows**：`%LOCALAPPDATA%\GhostDownloader\features\vsync_scroll_pack`
    * **macOS**：`~/Library/Application Support/GhostDownloader/features/vsync_scroll_pack`
@@ -72,7 +72,7 @@ git clone https://github.com/SaKuraSamui/Smoothie-Ghost-Downloader.git $dst
 
 ## 兼容性说明
 
-* **推荐使用 Windows（Windows 10 / 11）**：针对高刷新率显示器深度优化（60–240 Hz 实时同步）；**macOS 与 Linux** 仍待进一步深度优化与实机适配（持续适配中）。
+* **推荐使用 Windows（Windows 10 / 11）**：针对高刷新率显示器深度优化（60–360 Hz 实时同步）；**macOS（含 ProMotion 60/120 Hz、外接高刷显示器与原生触控板）与 Linux（Wayland / X11）** 已完成基础跨平台适配，仍待进一步深度优化与实机验证（持续适配中）。
 * 支持 Fluent 原生深浅色主题与第三方 MD3 主题，兼容所有已安装的协议与站点功能包卡片。
 * 加载页进度环等动态页面会自动保持原生动画，不影响正常加载反馈。
 
