@@ -16,7 +16,9 @@ from PySide6.QtGui import (
     QColor, QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QInputDevice,
     QPainter, QPen, QPixmap, QRegion, QWindow,
 )
-from PySide6.QtWidgets import QApplication, QFileIconProvider, QListWidget, QScrollArea, QStackedWidget, QWidget
+from PySide6.QtWidgets import (
+    QApplication, QFileIconProvider, QListWidget, QScrollArea, QSizePolicy, QStackedWidget, QStyle, QWidget,
+)
 from shiboken6 import isValid
 from qfluentwidgets import (
     FluentIcon, PrimaryToolButton, Theme, ToolButton, TransparentToolButton,
@@ -245,6 +247,30 @@ def _buttonMeta(buttonType: type) -> tuple[type, int, int]:
     if issubclass(buttonType, TransparentToolButton):
         return TransparentToolButton, 36, 30
     return ToolButton, 38, 32
+
+
+def _resolveLayoutSpacing(
+    layout: Any,
+    widget: QWidget,
+    ct1: QSizePolicy.ControlType,
+    ct2: QSizePolicy.ControlType,
+    orientation: Qt.Orientation,
+    fallback: int,
+) -> int:
+    """Resolves effective QBoxLayout spacing when layout.spacing() == -1 (e.g. macOS QMacStyle)."""
+    if layout is not None and (s := layout.spacing()) >= 0:
+        return s
+    if (style := widget.style()) is not None:
+        if (s := style.layoutSpacing(ct1, ct2, orientation, None, widget)) >= 0:
+            return s
+        pm = (
+            QStyle.PixelMetric.PM_LayoutHorizontalSpacing
+            if orientation == Qt.Orientation.Horizontal
+            else QStyle.PixelMetric.PM_LayoutVerticalSpacing
+        )
+        if (s := style.pixelMetric(pm, None, widget)) >= 0:
+            return s
+    return fallback
 
 
 def _cardSpecs(cardCls: type[TaskCard]) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
@@ -1487,22 +1513,51 @@ class _FlattenScrollLayer(_VsyncOverlay):
             return self._taskMetrics
         sample = next((c for c in liveCards.values() if isValid(c) and c.width() > 0), None)
         btnSizes: dict[type, tuple[int, int, int]] = {}
+        ct = QSizePolicy.ControlType
+        hor, ver = Qt.Orientation.Horizontal, Qt.Orientation.Vertical
         if sample is not None:
             m = sample.hBoxLayout.contentsMargins()
-            hMargin, rMargin, hSpace = m.left(), m.right(), sample.hBoxLayout.spacing()
+            hMargin, rMargin = m.left(), m.right()
             iconX, iconY = PAGE_MARGIN + sample.iconLabel.x(), sample.iconLabel.y()
             nl, contentLayout = sample.nameLabel, sample.hBoxLayout.itemAt(2).layout()
             textX, nameY, nameH, titleFont = PAGE_MARGIN + nl.x(), nl.y(), max(16, nl.height()), nl.font()
-            infoSpace = contentLayout.itemAt(1).layout().spacing()
-            infoSample = next(
-                (lbl for lbl in (*(getattr(sample, f"{f.name}Label") for f in sample.infoFields), sample.statusLabel)
-                 if not lbl.isHidden() and lbl.width() > 0),
-                None,
-            )
+            infoLayout = contentLayout.itemAt(1).layout()
+            visInfoLbls = [
+                lbl for lbl in (*(getattr(sample, f"{f.name}Label") for f in sample.infoFields), sample.statusLabel)
+                if not lbl.isHidden() and lbl.width() > 0
+            ]
+            visSampleBtns = [
+                b for spec in sample.buttons
+                if (b := getattr(sample, f"{spec.name}Button", None)) is not None and not b.isHidden() and b.width() > 0
+            ]
+            if (hs := sample.hBoxLayout.spacing()) >= 0:
+                hSpace = hs
+            elif len(visSampleBtns) >= 2:
+                hSpace = max(0, visSampleBtns[1].x() - (visSampleBtns[0].x() + visSampleBtns[0].width()))
+            else:
+                hSpace = _resolveLayoutSpacing(sample.hBoxLayout, sample, ct.ToolButton, ct.ToolButton, hor, 10 if isMd3 else 6)
+            if (is_ := infoLayout.spacing()) >= 0:
+                infoSpace = is_
+            elif len(visInfoLbls) >= 2:
+                infoSpace = max(0, visInfoLbls[1].x() - (visInfoLbls[0].x() + visInfoLbls[0].width()))
+            else:
+                infoSpace = _resolveLayoutSpacing(infoLayout, sample, ct.Label, ct.Label, hor, 10 if isMd3 else 6)
+            if visSampleBtns and nl.width() > 0:
+                contentRightGap = max(0, visSampleBtns[0].x() - (nl.x() + nl.width()))
+            else:
+                contentRightGap = (
+                    _resolveLayoutSpacing(sample.hBoxLayout, sample, ct.DefaultType, ct.ToolButton, hor, hSpace)
+                    + contentLayout.contentsMargins().right()
+                )
+            infoSample = visInfoLbls[0] if visInfoLbls else None
             infoY, infoH, bodyFont = (
                 (infoSample.y(), max(16, infoSample.height()), infoSample.font())
                 if infoSample is not None
-                else (nameY + nameH + contentLayout.spacing(), nameH, sample.statusLabel.font())
+                else (
+                    nameY + nameH + _resolveLayoutSpacing(contentLayout, sample, ct.DefaultType, ct.Label, ver, 4),
+                    nameH,
+                    sample.statusLabel.font(),
+                )
             )
             for c in liveCards.values():
                 if isValid(c) and c.width() > 0:
@@ -1518,7 +1573,9 @@ class _FlattenScrollLayer(_VsyncOverlay):
             bodyFont = getFont(14, QFont.Weight.Normal)
             titleFm, bodyFm = QFontMetrics(titleFont), QFontMetrics(bodyFont)
             hMargin = rMargin = 16 if isMd3 else 12
-            hSpace = infoSpace = 10 if isMd3 else 6
+            hSpace = 10 if isMd3 else _resolveLayoutSpacing(None, self._area, ct.ToolButton, ct.ToolButton, hor, 6)
+            infoSpace = 10 if isMd3 else _resolveLayoutSpacing(None, self._area, ct.Label, ct.Label, hor, 6)
+            contentRightGap = (10 if isMd3 else _resolveLayoutSpacing(None, self._area, ct.DefaultType, ct.ToolButton, hor, hSpace)) + (4 if isMd3 else 2)
             iconX, iconY = PAGE_MARGIN + hMargin + ((23 + hSpace) if selMode else 0), (rowH - 48) // 2
             textX = iconX + 48 + hSpace + (4 if isMd3 else 2)
             nameY, infoY = (12, 40) if isMd3 else (8, 33)
@@ -1527,7 +1584,7 @@ class _FlattenScrollLayer(_VsyncOverlay):
 
         accent = themeColor()
         self._taskMetrics = (
-            hMargin, rMargin, hSpace, infoSpace, iconX, iconY, textX, nameY, nameH, infoY, infoH,
+            hMargin, rMargin, hSpace, infoSpace, contentRightGap, iconX, iconY, textX, nameY, nameH, infoY, infoH,
             (nameH - 16) // 2, (infoH - 16) // 2, titleFont, bodyFont,
             QFontMetrics(titleFont), QFontMetrics(bodyFont),
             btnSizes, accent, QPen(QColor(0, 0, 0, 20 if dark else 15), 1.0),
@@ -1556,9 +1613,9 @@ class _FlattenScrollLayer(_VsyncOverlay):
         cardW = max(1, w - PAGE_MARGIN - max(0, PAGE_MARGIN - self._area.viewportMargins().right()))
         dark, accentName, isMd3 = self._dark, self._accentName, bool(self._area.property("md3Surface"))
         cardBg, textCol = _CARD_PALETTE[(isMd3, dark)]
-        radius, extraPad = (20.0, 4) if isMd3 else (5.0, 2)
+        radius = 20.0 if isMd3 else 5.0
         (
-            hMargin, rMargin, hSpace, infoSpace, iconX, iconY, textX, nameY, nameH, infoY, infoH,
+            hMargin, rMargin, hSpace, infoSpace, contentRightGap, iconX, iconY, textX, nameY, nameH, infoY, infoH,
             nameIconDy, infoIconDy, titleFont, bodyFont, titleFm, bodyFm, btnSizes,
             accent, borderPen, warnCol, checkedPen, checkedBg, icInfo,
         ) = self._getTaskMetrics(liveCards, isMd3, selMode, rowH, dark, dpr)
@@ -1588,8 +1645,8 @@ class _FlattenScrollLayer(_VsyncOverlay):
                     visBtns.append((cls, bw, bh, by, icName, bool(bstate.enabled)))
                     btnsW += bw
                 btnsX = PAGE_MARGIN + cardW - rMargin - btnsW - max(0, len(visBtns) - 1) * hSpace
-                infoRight = btnsX - hSpace
-                textW = max(60, infoRight - textX - extraPad)
+                infoRight = btnsX - contentRightGap
+                textW = max(60, infoRight - textX)
 
                 # Card surface & border (exact 2-pass match to CardWidget.paintEvent / MD3 surface)
                 if isChecked:
