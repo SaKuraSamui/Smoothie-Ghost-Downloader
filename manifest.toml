@@ -1,0 +1,8 @@
+[pack]
+id = "vsync_scroll_pack"
+name = "VSync 丝滑滚动"
+entry = "pack.py"
+class = "VsyncScrollPack"
+dependencies = []
+version = "2.9.0"
+gdMinVersion = "4.6.0"
