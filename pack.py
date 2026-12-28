@@ -1,7 +1,7 @@
 """Zero-drift full-window flattening scroll engine: subpixel (fx,fy) phase lock, multi-OS VSync & direct TaskCard tiles."""
 from __future__ import annotations
 
-import ctypes, math, sys, threading, time
+import math, sys, threading, time
 from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import suppress
@@ -10,10 +10,10 @@ from typing import Any
 
 from PySide6.QtCore import (
     QAbstractAnimation, QCoreApplication, QEasingCurve, QEvent, QFileInfo,
-    QMimeDatabase, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer,
+    QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer,
 )
 from PySide6.QtGui import (
-    QColor, QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QInputDevice,
+    QColor, QFont, QFontMetrics, QIcon, QImage,
     QPainter, QPen, QPixmap, QRegion, QWindow,
 )
 from PySide6.QtWidgets import (
@@ -31,35 +31,51 @@ from app.config.cfg import cfg
 from app.i18n import toLocalizedError
 from app.models.pack import FeaturePack, PackServices
 from app.models.task import TaskStatus
-from app.platform.filesystem import isExisting, splitStemExt
+from app.platform.filesystem import isExisting
 from app.view.components.scroll_area import FastScrollArea, PAGE_MARGIN, ScrollArea
+
+_IS_WIN32, _IS_DARWIN, _IS_LINUX = sys.platform == "win32", sys.platform == "darwin", sys.platform.startswith("linux")
+if not _IS_WIN32 and not _IS_DARWIN:
+    from PySide6.QtCore import QMimeDatabase
+    from PySide6.QtGui import QGuiApplication, QInputDevice
 
 TaskCard = _tc.TaskCard
 _VSYNC_EVENT = QEvent.Type(QEvent.registerEventType())
+_EVT_SHOW, _EVT_HIDE, _EVT_RESIZE, _EVT_WHEEL = QEvent.Type.Show, QEvent.Type.Hide, QEvent.Type.Resize, QEvent.Type.Wheel
+_EVT_MOUSE_PRESS, _EVT_UPDATE_REQ, _EVT_EXPOSE, _EVT_LAYOUT_REQ = (
+    QEvent.Type.MouseButtonPress, QEvent.Type.UpdateRequest, QEvent.Type.Expose, QEvent.Type.LayoutRequest,
+)
 _DPR_CHANGE_EVENT = getattr(QEvent.Type, "DevicePixelRatioChange", None)
-_USE_SYNC_REPAINT = sys.platform == "win32"
+_RESIZE_OR_DPR = (_EVT_RESIZE, _DPR_CHANGE_EVENT) if _DPR_CHANGE_EVENT is not None else (_EVT_RESIZE,)
+_TRANS_STOP_EVTS, _LIST_STOP_EVTS = (*_RESIZE_OR_DPR, _EVT_HIDE), (_EVT_HIDE, _EVT_MOUSE_PRESS)
+_POPUP_WIN_TYPES = (Qt.WindowType.ToolTip, Qt.WindowType.Popup)
+_ATTACH_WIDGET_TYPES = (ScrollArea, QListWidget, PopUpAniStackedWidget)
+_USE_SYNC_REPAINT = _IS_WIN32
 _DWM_FLUSH = None
 if sys.platform == "win32":
+    import ctypes
     try:
         _DWM_FLUSH = ctypes.WinDLL("dwmapi").DwmFlush
         _DWM_FLUSH.restype = ctypes.c_long
     except OSError:
         _DWM_FLUSH = None
 
-_PER_FILE_EXTS_MAP: dict[str, frozenset[str]] = {
-    "win32": frozenset(("exe", "lnk", "ico")),
-    "darwin": frozenset(("app", "icns", "webloc", "pkg")),
-    "linux": frozenset(("desktop", "appimage")),
-}
-_PER_FILE_EXTS = _PER_FILE_EXTS_MAP.get(sys.platform, frozenset())
+_PER_FILE_EXTS = (
+    frozenset(("exe", "lnk", "ico")) if _IS_WIN32 else
+    frozenset(("app", "icns", "webloc", "pkg")) if _IS_DARWIN else
+    frozenset(("desktop", "appimage")) if _IS_LINUX else frozenset()
+)
 _PIXMAP_CACHE: dict[tuple[Any, float], QPixmap] = {}
 _FLUENT_CACHE: dict[tuple[str, bool, float], QPixmap] = {}
 _BTN_CACHE: dict[tuple[type, str, bool, bool, str, float], QPixmap] = {}
 _EXISTS_CACHE: dict[str, tuple[float, bool]] = {}
 _CARD_SPEC_CACHE: dict[type, tuple[tuple[Any, ...], tuple[Any, ...]]] = {}
 _SHARED_PROVIDER: QFileIconProvider | None = None
-_SHARED_MIME_DB: QMimeDatabase | None = None
+_PIXMAP_THEME: bool | None = None
 _BTN_THEME: tuple[bool, str] | None = None
+if not _IS_WIN32 and not _IS_DARWIN:
+    _SHARED_MIME_DB: Any = None
+    _LINUX_MIME_KEY_CACHE: dict[str, str] = {}
 
 _ALIGN_VL = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
 _ELIDE_R, _TEXT_SINGLE = Qt.TextElideMode.ElideRight, Qt.TextFlag.TextSingleLine
@@ -92,24 +108,17 @@ def _provider() -> QFileIconProvider:
     return _SHARED_PROVIDER
 
 
-def _mimeDb() -> QMimeDatabase:
-    global _SHARED_MIME_DB
-    if _SHARED_MIME_DB is None:
-        _SHARED_MIME_DB = QMimeDatabase()
-    return _SHARED_MIME_DB
-
-
 def _bgEffect() -> str:
     item = getattr(cfg, "backgroundEffect", None)
     return item.value if item is not None else "None"
 
 
-def _canUseOpaque(widget: QWidget, bg: QColor | None) -> bool:
-    if bg is None:
-        return False
-    if sys.platform == "win32":
-        return True
-    return bg.alpha() == 255 and not widget.window().testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+if _IS_WIN32:
+    def _canUseOpaque(widget: QWidget, bg: QColor | None) -> bool:
+        return bg is not None
+else:
+    def _canUseOpaque(widget: QWidget, bg: QColor | None) -> bool:
+        return bg is not None and bg.alpha() == 255 and not widget.window().testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
 
 def _pixmapHasAlpha(pm: QPixmap) -> bool:
@@ -120,80 +129,81 @@ def _pixmapHasAlpha(pm: QPixmap) -> bool:
     return any(img.pixelColor(x, y).alpha() > 8 for y in range(0, h, max(1, h // 12)) for x in range(0, w, max(1, w // 12)))
 
 
-_LINUX_SINGLE_COMPRESS_MIMES = frozenset((
-    "", "application/octet-stream", "application/gzip", "application/x-xz",
-    "application/zstd", "application/x-bzip", "application/x-bzip2",
-))
-
-
 def _pathIconKey(path: str, isDir: bool) -> str:
     base = path[max(path.rfind("\\"), path.rfind("/")) + 1:]
     dot = base.rfind(".")
     ext = base[dot + 1:].lower() if dot > 0 else ""
-    if sys.platform == "darwin" and ext == "app":
+    if _IS_DARWIN and ext == "app":
         return path.replace("\\", "/")
     if isDir:
         return "dir"
-    perFile = _PER_FILE_EXTS_MAP.get(sys.platform, _PER_FILE_EXTS)
-    if ext in perFile:
+    if ext in _PER_FILE_EXTS:
         return path.replace("\\", "/")
-    if sys.platform.startswith("linux"):
-        mname = _mimeDb().mimeTypeForFile(path, QMimeDatabase.MatchMode.MatchExtension).name()
-        _, fullExt = splitStemExt(base)
-        if fullExt.count(".") > 1 and mname in _LINUX_SINGLE_COMPRESS_MIMES:
-            return fullExt[1:].lower()
-        return mname if mname and mname != "application/octet-stream" else ext
+    if _IS_LINUX and ext:
+        prev = base.rfind(".", 0, dot)
+        extKey = base[prev + 1:].lower() if (prev > 0 and dot - prev <= 5) else ext
+        if (mkey := _LINUX_MIME_KEY_CACHE.get(extKey)) is None:
+            mname = _mimeDb().mimeTypeForFile(f"f.{extKey}", QMimeDatabase.MatchMode.MatchExtension).name()
+            mkey = _cachePut(_LINUX_MIME_KEY_CACHE, extKey, mname if (mname and mname != "application/octet-stream") else ext, 512)
+        return mkey
     return ext
 
 
-def _cachedTaskIconPixmap(path: str, isDir: bool, dpr: float, info: QFileInfo | None = None) -> QPixmap:
-    key = (_pathIconKey(path, isDir), dpr)
-    if (pm := _PIXMAP_CACHE.get(key)) is not None:
-        return pm
-    prov, fi = _provider(), info if info is not None else QFileInfo(path)
-    ext = fi.suffix().lower()
-    if sys.platform == "win32":
+if _IS_WIN32:
+    def _resolveOsIcon(path: str, isDir: bool, dpr: float, prov: QFileIconProvider, fi: QFileInfo, ext: str) -> QPixmap | None:
         candidates: list[Any] = [QFileIconProvider.IconType.Folder if (isDir and not fi.isDir()) else fi]
         if not isDir and ext:
             candidates.append(QFileInfo(f"__gd_ext__.{ext}"))  # forces Win32 SHGFI_USEFILEATTRIBUTES registry icon
         candidates.append(QFileIconProvider.IconType.Folder if isDir else QFileIconProvider.IconType.File)
-        for src in candidates:
-            pm = prov.icon(src).pixmap(_ICON_SIZE, dpr)
-            if _pixmapHasAlpha(pm):
-                return _cachePut(_PIXMAP_CACHE, key, pm, 256)
-    elif sys.platform == "darwin":
+        return next((pm for src in candidates if _pixmapHasAlpha(pm := prov.icon(src).pixmap(_ICON_SIZE, dpr))), None)
+elif _IS_DARWIN:
+    def _resolveOsIcon(path: str, isDir: bool, dpr: float, prov: QFileIconProvider, fi: QFileInfo, ext: str) -> QPixmap | None:
         isBundle = ext == "app"
-        if fi.exists() or (isDir and not isBundle and fi.isDir()):
-            pm = prov.icon(fi).pixmap(_ICON_SIZE, dpr)
-            if _pixmapHasAlpha(pm):
-                return _cachePut(_PIXMAP_CACHE, key, pm, 256)
+        if fi.exists() and _pixmapHasAlpha(pm := prov.icon(fi).pixmap(_ICON_SIZE, dpr)):
+            return pm
         if not isDir and ext and (macPm := _macExtIconPixmap(ext, dpr)) is not None and _pixmapHasAlpha(macPm):
-            return _cachePut(_PIXMAP_CACHE, key, macPm, 256)
+            return macPm
         pm = prov.icon(QFileIconProvider.IconType.Folder if (isDir and not isBundle) else QFileIconProvider.IconType.File).pixmap(_ICON_SIZE, dpr)
-        if _pixmapHasAlpha(pm):
-            return _cachePut(_PIXMAP_CACHE, key, pm, 256)
-    else:
+        return pm if _pixmapHasAlpha(pm) else None
+else:
+    def _mimeDb() -> QMimeDatabase:
+        global _SHARED_MIME_DB
+        if _SHARED_MIME_DB is None:
+            _SHARED_MIME_DB = QMimeDatabase()
+        return _SHARED_MIME_DB
+
+    def _resolveOsIcon(path: str, isDir: bool, dpr: float, prov: QFileIconProvider, fi: QFileInfo, ext: str) -> QPixmap | None:
         if isDir:
-            themeIcons = (QIcon.fromTheme("folder"), prov.icon(QFileIconProvider.IconType.Folder))
+            icons = (QIcon.fromTheme("folder"), prov.icon(QFileIconProvider.IconType.Folder))
         else:
             mime = _mimeDb().mimeTypeForFile(path, QMimeDatabase.MatchMode.MatchExtension)
             names = [n for n in (mime.iconName(), mime.genericIconName(), "text-x-generic") if n]
-            themeIcons = tuple(
-                ic for ic in (
-                    *((prov.icon(fi),) if fi.exists() and ext in _PER_FILE_EXTS_MAP["linux"] else ()),
-                    *(QIcon.fromTheme(n) for n in names),
-                    prov.icon(fi if fi.exists() else QFileIconProvider.IconType.File),
-                )
-                if not ic.isNull()
+            icons = (
+                *((prov.icon(fi),) if fi.exists() and ext in _PER_FILE_EXTS else ()),
+                *(QIcon.fromTheme(n) for n in names),
+                prov.icon(fi if fi.exists() else QFileIconProvider.IconType.File),
             )
-        for ic in themeIcons:
-            pm = ic.pixmap(_ICON_SIZE, dpr)
-            if _pixmapHasAlpha(pm):
-                return _cachePut(_PIXMAP_CACHE, key, pm, 256)
-    fallback = (FluentIcon.FOLDER if isDir else FluentIcon.DOCUMENT).icon(
-        Theme.DARK if isDarkTheme() else Theme.LIGHT
-    ).pixmap(_ICON_SIZE, dpr)
-    return _cachePut(_PIXMAP_CACHE, key, fallback, 256)
+        return next((pm for ic in icons if not ic.isNull() and _pixmapHasAlpha(pm := ic.pixmap(_ICON_SIZE, dpr))), None)
+
+
+def _cachedTaskIconPixmap(
+    path: str, isDir: bool, dpr: float, info: QFileInfo | None = None, dark: bool | None = None
+) -> QPixmap:
+    global _PIXMAP_THEME
+    curDark = isDarkTheme() if dark is None else dark
+    if curDark != _PIXMAP_THEME:
+        _PIXMAP_CACHE.clear()
+        _PIXMAP_THEME = curDark
+    key = (_pathIconKey(path, isDir), dpr)
+    if (pm := _PIXMAP_CACHE.get(key)) is not None:
+        return pm
+    prov, fi = _provider(), info if info is not None else QFileInfo(path)
+    pm = _resolveOsIcon(path, isDir, dpr, prov, fi, fi.suffix().lower())
+    if pm is None:
+        pm = (FluentIcon.FOLDER if isDir else FluentIcon.DOCUMENT).icon(
+            Theme.DARK if curDark else Theme.LIGHT
+        ).pixmap(_ICON_SIZE, dpr)
+    return _cachePut(_PIXMAP_CACHE, key, pm, 256)
 
 
 class _CachedIconProvider(QFileIconProvider):
@@ -271,6 +281,16 @@ def _resolveLayoutSpacing(
         if (s := style.pixelMetric(pm, None, widget)) >= 0:
             return s
     return fallback
+
+
+def _measureSpacing(
+    layout: Any, widget: QWidget, items: list[QWidget], ct: QSizePolicy.ControlType, fallback: int
+) -> int:
+    if (s := layout.spacing()) >= 0:
+        return s
+    if len(items) >= 2:
+        return max(0, items[1].x() - (items[0].x() + items[0].width()))
+    return _resolveLayoutSpacing(layout, widget, ct, ct, Qt.Orientation.Horizontal, fallback)
 
 
 def _cardSpecs(cardCls: type[TaskCard]) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
@@ -396,7 +416,7 @@ def _syncWidgetLayout(root: QWidget, w: int, h: int) -> None:
     root.setGeometry(0, 0, w, h)
     if root.layout() is not None:
         root.layout().activate()
-    QCoreApplication.sendPostedEvents(root, QEvent.Type.LayoutRequest)
+    QCoreApplication.sendPostedEvents(root, _EVT_LAYOUT_REQ)
     for child in root.findChildren(QWidget):
         if not child.isHidden() and child.layout() is not None:
             child.layout().activate()
@@ -406,14 +426,15 @@ def _syncWidgetLayout(root: QWidget, w: int, h: int) -> None:
         root._refreshViewport()
 
 
-def _isTouchpadEvent(ev: Any) -> bool:
-    if ev.phase() != Qt.ScrollPhase.NoScrollPhase or not ev.pixelDelta().isNull():
-        return True
-    if sys.platform.startswith("linux"):
-        dev = ev.device() if hasattr(ev, "device") else None
-        if dev is not None and dev.type() == QInputDevice.DeviceType.TouchPad:
+if _IS_LINUX:
+    def _isTouchpadEvent(ev: Any) -> bool:
+        if ev.phase() != Qt.ScrollPhase.NoScrollPhase or not ev.pixelDelta().isNull():
             return True
-    return False
+        dev = ev.device() if hasattr(ev, "device") else None
+        return dev is not None and dev.type() == QInputDevice.DeviceType.TouchPad
+else:
+    def _isTouchpadEvent(ev: Any) -> bool:
+        return ev.phase() != Qt.ScrollPhase.NoScrollPhase or not ev.pixelDelta().isNull()
 
 
 def _classifyWheel(ev: Any) -> tuple[str, int]:
@@ -475,318 +496,35 @@ def _resolveWindow(window: QWidget | QWindow | None) -> tuple[QWidget | None, QW
     return tlw, tlw.windowHandle() if tlw is not None else None
 
 
-class _CAFrameRateRange(ctypes.Structure):
-    _fields_ = [("minimum", ctypes.c_float), ("maximum", ctypes.c_float), ("preferred", ctypes.c_float)]
-
-
-class _CGPoint(ctypes.Structure):
-    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
-
-
-class _CGSize(ctypes.Structure):
-    _fields_ = [("width", ctypes.c_double), ("height", ctypes.c_double)]
-
-
-class _CGRect(ctypes.Structure):
-    _fields_ = [("origin", _CGPoint), ("size", _CGSize)]
-
-
-def _macSelectFrameRateRange(
-    isBuiltin: bool, maxFps: float, isVrr: bool, lowPower: bool
-) -> tuple[float, float, float]:
-    if lowPower:
-        hi = min(60.0, max(30.0, maxFps))
-        return (30.0, hi, hi)
-    if isBuiltin and maxFps >= 120.0 and isVrr:
-        return (80.0, 120.0, 120.0)
-    if not isBuiltin and isVrr:
-        return (min(60.0, maxFps), maxFps, maxFps)
-    fps = _clampHz(maxFps)
-    return (fps, fps, fps)
-
-
-_MAC_OBJC: _MacObjC | None = None
+_MAC_OBJC: Any = None
 _MAC_OBJC_PROBED = False
 _MAC_DISPATCH: dict[int, Callable[[int], None]] = {}
 _MAC_NOTIFY_CB: list[Callable[[], None]] = []
-
-
-class _MacObjC:
-    """Lazy ARM64/x86_64 ABI-safe ctypes ObjC bridge for macOS 14+ CADisplayLink & UTType PNG icons."""
-
-    def __init__(self) -> None:
-        c_vp, c_b, c_d = ctypes.c_void_p, ctypes.c_bool, ctypes.c_double
-        c_l, c_ul, c_u32 = ctypes.c_long, ctypes.c_ulong, ctypes.c_uint32
-        self._objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
-        self._foundation = ctypes.CDLL("/System/Library/Frameworks/Foundation.framework/Foundation")
-        self._appkit = ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
-        self._cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
-        try:
-            self._ut = ctypes.CDLL("/System/Library/Frameworks/UniformTypeIdentifiers.framework/UniformTypeIdentifiers")
-        except OSError:
-            self._ut = None
-
-        self._objc.objc_getClass.argtypes, self._objc.objc_getClass.restype = [ctypes.c_char_p], c_vp
-        self._objc.sel_registerName.argtypes, self._objc.sel_registerName.restype = [ctypes.c_char_p], c_vp
-        self._objc.objc_allocateClassPair.argtypes, self._objc.objc_allocateClassPair.restype = [c_vp, ctypes.c_char_p, ctypes.c_size_t], c_vp
-        self._objc.class_addMethod.argtypes, self._objc.class_addMethod.restype = [c_vp, c_vp, c_vp, ctypes.c_char_p], c_b
-        self._objc.class_replaceMethod.argtypes, self._objc.class_replaceMethod.restype = [c_vp, c_vp, c_vp, ctypes.c_char_p], c_vp
-        self._objc.objc_registerClassPair.argtypes, self._objc.objc_registerClassPair.restype = [c_vp], None
-
-        self._cg.CGDisplayIsBuiltin.argtypes, self._cg.CGDisplayIsBuiltin.restype = [c_u32], c_u32
-        self._cg.CGDisplayCopyDisplayMode.argtypes, self._cg.CGDisplayCopyDisplayMode.restype = [c_u32], c_vp
-        self._cg.CGDisplayModeGetRefreshRate.argtypes, self._cg.CGDisplayModeGetRefreshRate.restype = [c_vp], c_d
-        self._cg.CGDisplayModeRelease.argtypes, self._cg.CGDisplayModeRelease.restype = [c_vp], None
-
-        addr = ctypes.cast(self._objc.objc_msgSend, c_vp).value
-        self.msg_id = ctypes.CFUNCTYPE(c_vp, c_vp, c_vp)(addr)
-        self.msg_id_id = ctypes.CFUNCTYPE(c_vp, c_vp, c_vp, c_vp)(addr)
-        self.msg_id_id_id = ctypes.CFUNCTYPE(c_vp, c_vp, c_vp, c_vp, c_vp)(addr)
-        self.msg_id_cstr = ctypes.CFUNCTYPE(c_vp, c_vp, c_vp, ctypes.c_char_p)(addr)
-        self.msg_id_ul_id = ctypes.CFUNCTYPE(c_vp, c_vp, c_vp, c_ul, c_vp)(addr)
-        self.msg_id_rect_id_id = ctypes.CFUNCTYPE(c_vp, c_vp, c_vp, ctypes.POINTER(_CGRect), c_vp, c_vp)(addr)
-        self.msg_bool = ctypes.CFUNCTYPE(c_b, c_vp, c_vp)(addr)
-        self.msg_bool_sel = ctypes.CFUNCTYPE(c_b, c_vp, c_vp, c_vp)(addr)
-        self.msg_void = ctypes.CFUNCTYPE(None, c_vp, c_vp)(addr)
-        self.msg_void_bool = ctypes.CFUNCTYPE(None, c_vp, c_vp, c_b)(addr)
-        self.msg_void_id = ctypes.CFUNCTYPE(None, c_vp, c_vp, c_vp)(addr)
-        self.msg_void_id_id = ctypes.CFUNCTYPE(None, c_vp, c_vp, c_vp, c_vp)(addr)
-        self.msg_void_obs = ctypes.CFUNCTYPE(None, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp)(addr)
-        self.msg_void_range = ctypes.CFUNCTYPE(None, c_vp, c_vp, _CAFrameRateRange)(addr)
-        self.msg_dbl = ctypes.CFUNCTYPE(c_d, c_vp, c_vp)(addr)
-        self.msg_long = ctypes.CFUNCTYPE(c_l, c_vp, c_vp)(addr)
-        self.msg_ulong = ctypes.CFUNCTYPE(c_ul, c_vp, c_vp)(addr)
-        self.msg_u32 = ctypes.CFUNCTYPE(c_u32, c_vp, c_vp)(addr)
-
-        self._sels: dict[bytes, int] = {}
-        self.commonModes = c_vp.in_dll(self._foundation, "NSRunLoopCommonModes").value
-        self.powerNotif = c_vp.in_dll(self._foundation, "NSProcessInfoPowerStateDidChangeNotification").value
-        self.screenNotif = c_vp.in_dll(self._appkit, "NSApplicationDidChangeScreenParametersNotification").value
-        self._targetCls = self._registerTargetClass()
-        self.target = self.msg_id(self.msg_id(self._targetCls, self.sel(b"alloc")), self.sel(b"init"))
-        pool = self.msg_id(self.msg_id(self.cls(b"NSAutoreleasePool"), self.sel(b"alloc")), self.sel(b"init"))
-        try:
-            self._screenNumKey = self.msg_id(self.nsstr("NSScreenNumber"), self.sel(b"retain"))
-        finally:
-            if pool:
-                self.msg_void(pool, self.sel(b"drain"))
-
-    def cls(self, name: bytes) -> int:
-        return self._objc.objc_getClass(name) or 0
-
-    def sel(self, name: bytes) -> int:
-        if (s := self._sels.get(name)) is None:
-            s = self._objc.sel_registerName(name)
-            self._sels[name] = s
-        return s
-
-    def nsstr(self, text: str) -> int:
-        return self.msg_id_cstr(self.cls(b"NSString"), self.sel(b"stringWithUTF8String:"), text.encode("utf-8"))
-
-    def _registerTargetClass(self) -> int:
-        impType = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
-
-        @impType
-        def _onTick(_self: int, _cmd: int, link: int) -> None:
-            if (cb := _MAC_DISPATCH.get(int(link))) is not None:
-                cb(int(link))
-
-        @impType
-        def _onNotify(_self: int, _cmd: int, _note: int) -> None:
-            for cb in list(_MAC_NOTIFY_CB):
-                cb()
-
-        self._imps = (_onTick, _onNotify)
-        tickPtr = ctypes.cast(_onTick, ctypes.c_void_p).value
-        notePtr = ctypes.cast(_onNotify, ctypes.c_void_p).value
-        name = b"GDVsyncDisplayLinkTarget"
-        if (targetCls := self.cls(name)):
-            self._objc.class_replaceMethod(targetCls, self.sel(b"onTick:"), tickPtr, b"v@:@")
-            self._objc.class_replaceMethod(targetCls, self.sel(b"onNotify:"), notePtr, b"v@:@")
-            return targetCls
-        targetCls = self._objc.objc_allocateClassPair(self.cls(b"NSObject"), name, 0)
-        self._objc.class_addMethod(targetCls, self.sel(b"onTick:"), tickPtr, b"v@:@")
-        self._objc.class_addMethod(targetCls, self.sel(b"onNotify:"), notePtr, b"v@:@")
-        self._objc.objc_registerClassPair(targetCls)
-        return targetCls
-
-    def supportsWindowDisplayLink(self) -> bool:
-        nsWinCls = self.cls(b"NSWindow")
-        return bool(nsWinCls and self.msg_bool_sel(
-            nsWinCls, self.sel(b"instancesRespondToSelector:"), self.sel(b"displayLinkWithTarget:selector:")
-        ))
-
-    def isLowPowerMode(self) -> bool:
-        procInfo = self.msg_id(self.cls(b"NSProcessInfo"), self.sel(b"processInfo"))
-        return bool(procInfo and self.msg_bool(procInfo, self.sel(b"isLowPowerModeEnabled")))
-
-    def nsWindowForWidget(self, tlw: QWidget) -> int:
-        nsView = int(tlw.winId())
-        return int(self.msg_id(nsView, self.sel(b"window")) or 0) if nsView else 0
-
-    def probeWindowDisplay(self, nsWin: int, fallbackHz: float) -> tuple[bool, float, bool, float]:
-        """Returns (isBuiltin, maxFps, isVrr, exactHz) for nsWin's current NSScreen."""
-        screen = self.msg_id(nsWin, self.sel(b"screen"))
-        if not screen:
-            return False, fallbackHz, False, fallbackHz
-        isBuiltin, modeHz = False, 0.0
-        desc = self.msg_id(screen, self.sel(b"deviceDescription"))
-        if desc:
-            num = self.msg_id_id(desc, self.sel(b"objectForKey:"), self._screenNumKey)
-            if num:
-                did = int(self.msg_u32(num, self.sel(b"unsignedIntValue")))
-                isBuiltin = bool(self._cg.CGDisplayIsBuiltin(did))
-                if (mode := self._cg.CGDisplayCopyDisplayMode(did)):
-                    try:
-                        modeHz = float(self._cg.CGDisplayModeGetRefreshRate(mode))
-                    finally:
-                        self._cg.CGDisplayModeRelease(mode)
-        maxFps = float(self.msg_long(screen, self.sel(b"maximumFramesPerSecond")))
-        minInt = float(self.msg_dbl(screen, self.sel(b"minimumRefreshInterval")))
-        maxInt = float(self.msg_dbl(screen, self.sel(b"maximumRefreshInterval")))
-        isVrr = minInt > 0.0 and maxInt > minInt + 1e-4
-        if modeHz > 1.0:
-            exactHz = modeHz
-        elif minInt > 0.0:
-            exactHz = 1.0 / minInt
-        elif maxFps > 1.0:
-            exactHz = maxFps
-        else:
-            exactHz = fallbackHz
-        return isBuiltin, maxFps if maxFps > 1.0 else exactHz, isVrr, _clampHz(exactHz)
-
-    def createDisplayLink(self, nsWin: int) -> int:
-        link = self.msg_id_id_id(nsWin, self.sel(b"displayLinkWithTarget:selector:"), self.target, self.sel(b"onTick:"))
-        if not link:
-            return 0
-        self.msg_id(link, self.sel(b"retain"))
-        self.msg_void_bool(link, self.sel(b"setPaused:"), True)
-        runLoop = self.msg_id(self.cls(b"NSRunLoop"), self.sel(b"mainRunLoop"))
-        self.msg_void_id_id(link, self.sel(b"addToRunLoop:forMode:"), runLoop, self.commonModes)
-        return int(link)
-
-    def setLinkPaused(self, link: int, paused: bool) -> None:
-        self.msg_void_bool(link, self.sel(b"setPaused:"), paused)
-
-    def setLinkRange(self, link: int, lo: float, hi: float, pref: float) -> None:
-        self.msg_void_range(link, self.sel(b"setPreferredFrameRateRange:"), _CAFrameRateRange(lo, hi, pref))
-
-    def linkDuration(self, link: int) -> float:
-        ts = float(self.msg_dbl(link, self.sel(b"timestamp")))
-        targetTs = float(self.msg_dbl(link, self.sel(b"targetTimestamp")))
-        return targetTs - ts if targetTs > ts else 0.0
-
-    def invalidateLink(self, link: int) -> None:
-        self.msg_void(link, self.sel(b"invalidate"))
-        self.msg_void(link, self.sel(b"release"))
-
-    def registerObservers(self) -> None:
-        center = self.msg_id(self.cls(b"NSNotificationCenter"), self.sel(b"defaultCenter"))
-        if center:
-            for name in (self.powerNotif, self.screenNotif):
-                if name:
-                    self.msg_void_obs(center, self.sel(b"addObserver:selector:name:object:"), self.target, self.sel(b"onNotify:"), name, None)
-
-    def removeObservers(self) -> None:
-        center = self.msg_id(self.cls(b"NSNotificationCenter"), self.sel(b"defaultCenter"))
-        if center:
-            self.msg_void_id(center, self.sel(b"removeObserver:"), self.target)
-
-    def extIconPng(self, ext: str, px: int) -> bytes | None:
-        utCls = self.cls(b"UTType")
-        wsCls = self.cls(b"NSWorkspace")
-        repCls = self.cls(b"NSBitmapImageRep")
-        if not (utCls and wsCls and repCls):
-            return None
-        pool = self.msg_id(self.msg_id(self.cls(b"NSAutoreleasePool"), self.sel(b"alloc")), self.sel(b"init"))
-        try:
-            ut = self.msg_id_id(utCls, self.sel(b"typeWithFilenameExtension:"), self.nsstr(ext))
-            if not ut:
-                return None
-            ws = self.msg_id(wsCls, self.sel(b"sharedWorkspace"))
-            nsImg = self.msg_id_id(ws, self.sel(b"iconForContentType:"), ut)
-            if not nsImg:
-                return None
-            rect = _CGRect(_CGPoint(0.0, 0.0), _CGSize(float(px), float(px)))
-            cgImg = self.msg_id_rect_id_id(nsImg, self.sel(b"CGImageForProposedRect:context:hints:"), ctypes.byref(rect), None, None)
-            if not cgImg:
-                return None
-            rep = self.msg_id_id(self.msg_id(repCls, self.sel(b"alloc")), self.sel(b"initWithCGImage:"), cgImg)
-            if not rep:
-                return None
-            try:
-                emptyDict = self.msg_id(self.cls(b"NSDictionary"), self.sel(b"dictionary"))
-                data = self.msg_id_ul_id(rep, self.sel(b"representationUsingType:properties:"), 4, emptyDict)
-                if not data:
-                    return None
-                length = int(self.msg_ulong(data, self.sel(b"length")))
-                ptr = self.msg_id(data, self.sel(b"bytes"))
-                return ctypes.string_at(ptr, length) if (ptr and length > 0) else None
-            finally:
-                self.msg_void(rep, self.sel(b"release"))
-        finally:
-            if pool:
-                self.msg_void(pool, self.sel(b"drain"))
-
-
-def _getMacObjC() -> _MacObjC | None:
-    global _MAC_OBJC, _MAC_OBJC_PROBED
-    if _MAC_OBJC_PROBED:
-        return _MAC_OBJC
-    _MAC_OBJC_PROBED = True
-    if sys.platform != "darwin":
-        return None
-    try:
-        _MAC_OBJC = _MacObjC()
-    except (OSError, AttributeError, ValueError):
-        _MAC_OBJC = None
-    return _MAC_OBJC
-
-
-def _macExtIconPixmap(ext: str, dpr: float) -> QPixmap | None:
-    objc = _getMacObjC()
-    if objc is None:
-        return None
-    px = max(1, _qRound(48 * dpr))
-    try:
-        raw = objc.extIconPng(ext, px)
-    except Exception:
-        return None
-    if not raw:
-        return None
-    pm = QPixmap()
-    if not pm.loadFromData(raw, "PNG") or pm.isNull():
-        return None
-    if pm.width() != px or pm.height() != px:
-        pm = pm.scaled(px, px, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-    pm.setDevicePixelRatio(dpr)
-    return pm
+_MAC_NOTIFY_LOCK = threading.Lock()
 
 
 class _VsyncDriverBase(QObject):
-    """Shared per-window refresh-rate & frame-budget tracking for VSync drivers."""
+    """Shared per-window refresh-rate, frame-budget, callback-registry & QWindow lifecycle base."""
 
     _MIN_HZ = 24.0
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._windowHz: dict[int, float] = {}
+        self._cbs: dict[int, set[Callable[[float], None]]] = {}
+        self._cbWin: dict[Callable[[float], None], int] = {}
+        self._tlws: dict[int, QWidget] = {}
+        self._watchedHandles: dict[int, tuple[QWindow, Callable[..., None]]] = {}
         self._hz = 60.0
-        if (screen := QApplication.primaryScreen()) is not None:
-            self.setRefreshRate(screen.refreshRate())
+        if (screen := QApplication.primaryScreen()) is not None and (hz := screen.refreshRate()) and hz > 1.0:
+            self._hz = _clampHz(hz, self._MIN_HZ)
 
-    @property
-    def frameBudgetMs(self) -> float:
-        return 1000.0 / self._hz
+    def frameBudgetMsForId(self, hid: int) -> float:
+        return 1000.0 / (self._windowHz.get(hid, self._hz) if hid else self._hz)
 
     def frameBudgetMsFor(self, window: QWidget | QWindow | None = None) -> float:
         _, handle = _resolveWindow(window)
-        hz = self._windowHz.get(id(handle), self._hz) if handle is not None else self._hz
-        return 1000.0 / hz
-
-    def setRefreshRate(self, hz: float) -> None:
-        if hz and hz > 1.0:
-            self._hz = _clampHz(hz, self._MIN_HZ)
+        return self.frameBudgetMsForId(id(handle) if handle is not None else 0)
 
     def setWindowRefreshRate(self, handle: QWindow | None, hz: float) -> None:
         if hz and hz > 1.0:
@@ -799,530 +537,799 @@ class _VsyncDriverBase(QObject):
     def removeWindow(self, handle: QWindow | int) -> None:
         self._windowHz.pop(handle if isinstance(handle, int) else id(handle), None)
 
+    def requestStop(self) -> None: pass
 
-class _Win32DwmDriver(_VsyncDriverBase):
-    """Win32 DwmFlush VSync pacer with 1.5 ms hybrid-GPU/VRR busy-spin guard & per-window refresh tracking."""
+    def _bindCb(self, cb: Callable[[float], None], wk: int) -> int | None:
+        emptied: int | None = None
+        if (old := self._cbWin.get(cb)) is not None and old != wk and (s := self._cbs.get(old)) is not None:
+            s.discard(cb)
+            if not s:
+                self._cbs.pop(old, None)
+                emptied = old
+        self._cbWin[cb] = wk
+        self._cbs.setdefault(wk, set()).add(cb)
+        return emptied
 
-    def __init__(self, parent: QObject | None = None) -> None:
-        super().__init__(parent)
-        self._lock = threading.Lock()
-        self._callbacks: dict[Callable[[float], None], int] = {}
-        self._wake, self._stop = threading.Event(), threading.Event()
-        self._pending = False
-        self._thread = threading.Thread(target=self._loop, name="gd-vsync-flatten", daemon=True)
-        self._thread.start()
+    def _unbindCb(self, cb: Callable[[float], None]) -> int | None:
+        if (wk := self._cbWin.pop(cb, None)) is not None and (s := self._cbs.get(wk)) is not None:
+            s.discard(cb)
+            if not s:
+                self._cbs.pop(wk, None)
+                return wk
+        return None
 
-    def setWindowRefreshRate(self, handle: QWindow | None, hz: float) -> None:
-        with self._lock:
-            super().setWindowRefreshRate(handle, hz)
+    def _dropWindowCbs(self, hid: int) -> None:
+        for cb in self._cbs.pop(hid, ()):
+            self._cbWin.pop(cb, None)
+        self._tlws.pop(hid, None)
+        self._windowHz.pop(hid, None)
 
-    def removeWindow(self, handle: QWindow | int) -> None:
-        with self._lock:
-            super().removeWindow(handle)
+    def _flushWindowUpdate(self, hid: int) -> None:
+        if (tlw := self._tlws.get(hid)) is not None and isValid(tlw):
+            QCoreApplication.sendPostedEvents(tlw, _EVT_UPDATE_REQ)
 
-    def register(self, cb: Callable[[float], None], window: QWidget | QWindow | None = None) -> None:
-        _, handle = _resolveWindow(window)
-        with self._lock:
-            self._callbacks[cb] = id(handle) if handle is not None else 0
+    def _watchWindow(self, hid: int, handle: QWindow) -> None:
+        if hid in self._watchedHandles:
+            return
+        def _onDestroyed(*_args: Any, _h: int = hid) -> None:
+            self._watchedHandles.pop(_h, None)
+            self.removeWindow(_h)
+        self._watchedHandles[hid] = (handle, _onDestroyed)
+        handle.destroyed.connect(_onDestroyed)
+
+    def _unwatchWindow(self, hid: int) -> None:
+        if (entry := self._watchedHandles.pop(hid, None)) is not None and isValid(entry[0]):
+            with suppress(RuntimeError):
+                entry[0].destroyed.disconnect(entry[1])
+
+    def _allWindowIds(self) -> set[int]:
+        return {*self._cbs, *self._tlws, *self._watchedHandles, *self._windowHz}
+
+
+def _loadWin32Backend() -> type[_VsyncDriverBase]:
+    if (cls := globals().get("_Win32DwmDriver")) is not None:
+        return cls
+
+    class _Win32DwmDriver(_VsyncDriverBase):
+        """Win32 DwmFlush VSync pacer with 1.5 ms hybrid-GPU/VRR busy-spin guard & per-window refresh tracking."""
+
+        def __init__(self, parent: QObject | None = None) -> None:
+            super().__init__(parent)
+            self._lock = threading.Lock()
+            self._callbacks: dict[Callable[[float], None], int] = {}
+            self._cachedActiveHz = self._hz
+            self._wake, self._stop, self._pending = threading.Event(), threading.Event(), False
+            self._thread = threading.Thread(target=self._loop, name="gd-vsync-flatten", daemon=True)
+            self._thread.start()
+
+        def _recomputeActiveHz(self) -> None:
+            self._cachedActiveHz = max((self._windowHz.get(h, self._hz) for h in self._callbacks.values()), default=self._hz)
+
+        def setWindowRefreshRate(self, handle: QWindow | None, hz: float) -> None:
+            with self._lock:
+                super().setWindowRefreshRate(handle, hz)
+                self._recomputeActiveHz()
+
+        def removeWindow(self, handle: QWindow | int) -> None:
+            with self._lock:
+                super().removeWindow(handle)
+                self._recomputeActiveHz()
+
+        def register(self, cb: Callable[[float], None], window: QWidget | QWindow | None = None) -> None:
+            _, handle = _resolveWindow(window)
+            with self._lock:
+                self._callbacks[cb] = id(handle) if handle is not None else 0
+                self._recomputeActiveHz()
+                self._wake.set()
+
+        def unregister(self, cb: Callable[[float], None]) -> None:
+            with self._lock:
+                self._callbacks.pop(cb, None)
+                self._recomputeActiveHz()
+                if not self._callbacks:
+                    self._wake.clear()
+
+        def requestStop(self) -> None:
+            self._stop.set()
             self._wake.set()
 
-    def unregister(self, cb: Callable[[float], None]) -> None:
-        with self._lock:
-            self._callbacks.pop(cb, None)
-            if not self._callbacks:
-                self._wake.clear()
-
-    def shutdown(self) -> None:
-        self._stop.set()
-        with self._lock:
-            self._callbacks.clear()
-        self._wake.set()
-        self._thread.join(timeout=0.1)
-
-    def _activeHz(self) -> float:
-        with self._lock:
-            rates = [self._windowHz.get(hid, self._hz) for hid in self._callbacks.values()]
-        return max(rates) if rates else self._hz
-
-    def _loop(self) -> None:
-        while not self._stop.is_set():
-            self._wake.wait()
-            if self._stop.is_set():
-                return
-            interval, t0 = 1.0 / self._activeHz(), time.perf_counter()
-            if _DWM_FLUSH is None or _DWM_FLUSH() != 0:
-                time.sleep(interval)
-            elif (elapsed := time.perf_counter() - t0) < 0.0015:
-                # Guard against instant-return DwmFlush on Optimus/hybrid-GPU/RDP/VRR drivers
-                time.sleep(max(0.001, interval - elapsed))
-            if self._stop.is_set():
-                return
+        def shutdown(self) -> None:
+            self._stop.set()
             with self._lock:
-                if not self._callbacks or self._pending:
-                    continue
-                self._pending = True
-            QCoreApplication.postEvent(self, QEvent(_VSYNC_EVENT))
-
-    def event(self, ev: QEvent) -> bool:
-        if ev.type() == _VSYNC_EVENT:
-            with self._lock:
-                self._pending, cbs = False, list(self._callbacks)
-            now = time.perf_counter()
-            for cb in cbs:
-                cb(now)
-            return True
-        return super().event(ev)
-
-
-class _XcbTickEvent(QEvent):
-    def __init__(self, wk: int) -> None:
-        super().__init__(_VSYNC_EVENT)
-        self.wk = wk
-
-
-class _XcbDeadlineDriver(_VsyncDriverBase):
-    """Linux X11 / generic fallback: per-window drift-free monotonic deadline pacer (next_t += 1/hz)."""
-
-    _MIN_HZ = 30.0
-
-    def __init__(self, parent: QObject | None = None) -> None:
-        super().__init__(parent)
-        self._lock = threading.Lock()
-        self._cbs: dict[int, set[Callable[[float], None]]] = {}
-        self._cbWin: dict[Callable[[float], None], int] = {}
-        self._pending: set[int] = set()
-        self._wake, self._stop = threading.Event(), threading.Event()
-        self._thread = threading.Thread(target=self._loop, name="gd-vsync-xcb", daemon=True)
-        self._thread.start()
-
-    def setWindowRefreshRate(self, handle: QWindow | None, hz: float) -> None:
-        with self._lock:
-            super().setWindowRefreshRate(handle, hz)
-
-    def removeWindow(self, handle: QWindow | int) -> None:
-        hid = handle if isinstance(handle, int) else id(handle)
-        with self._lock:
-            for cb in self._cbs.pop(hid, ()):
-                self._cbWin.pop(cb, None)
-            self._windowHz.pop(hid, None)
-            self._pending.discard(hid)
-
-    def register(self, cb: Callable[[float], None], window: QWidget | QWindow | None = None) -> None:
-        _, handle = _resolveWindow(window)
-        wk = id(handle) if handle is not None else 0
-        with self._lock:
-            if (old := self._cbWin.get(cb)) is not None and old != wk:
-                if (s := self._cbs.get(old)) is not None:
-                    s.discard(cb)
-                    if not s:
-                        self._cbs.pop(old, None)
-            self._cbWin[cb] = wk
-            self._cbs.setdefault(wk, set()).add(cb)
+                self._callbacks.clear()
+                self._cachedActiveHz = self._hz
             self._wake.set()
+            if self._thread.is_alive():
+                self._thread.join(timeout=0.1)
 
-    def unregister(self, cb: Callable[[float], None]) -> None:
-        with self._lock:
-            if (wk := self._cbWin.pop(cb, None)) is not None:
-                if (s := self._cbs.get(wk)) is not None:
-                    s.discard(cb)
-                    if not s:
-                        self._cbs.pop(wk, None)
-                        self._pending.discard(wk)
-
-    def shutdown(self) -> None:
-        self._stop.set()
-        with self._lock:
-            self._cbs.clear()
-            self._cbWin.clear()
-            self._pending.clear()
-        self._wake.set()
-        self._thread.join(timeout=0.1)
-
-    def _loop(self) -> None:
-        nextDue: dict[int, float] = {}
-        while not self._stop.is_set():
-            with self._lock:
-                rates = {wk: self._windowHz.get(wk, self._hz) for wk, cbs in self._cbs.items() if cbs}
-            if not rates:
-                nextDue.clear()
+        def _loop(self) -> None:
+            while not self._stop.is_set():
                 self._wake.wait()
-                self._wake.clear()
-                continue
-            now = time.perf_counter()
-            for wk in list(nextDue):
-                if wk not in rates:
-                    nextDue.pop(wk, None)
-            for wk, hz in rates.items():
-                if wk not in nextDue:
-                    nextDue[wk] = now + 1.0 / hz
-            rem = min(nextDue.values()) - now
-            if rem > 0.0002:
-                self._wake.wait(timeout=rem)
-                self._wake.clear()
                 if self._stop.is_set():
                     return
-                now = time.perf_counter()
-            dueKeys: list[int] = []
-            for wk, hz in rates.items():
-                due = nextDue.get(wk)
-                if due is not None and due <= now + 0.0003:
-                    interval = 1.0 / hz
-                    nxt = due + interval
-                    nextDue[wk] = nxt if nxt > now else (now + interval)
-                    dueKeys.append(wk)
-            for wk in dueKeys:
+                interval, t0 = 1.0 / self._cachedActiveHz, time.perf_counter()
+                if _DWM_FLUSH is None or _DWM_FLUSH() != 0:
+                    time.sleep(interval)
+                elif (elapsed := time.perf_counter() - t0) < 0.0015:
+                    # Guard against instant-return DwmFlush on Optimus/hybrid-GPU/RDP/VRR drivers
+                    time.sleep(max(0.001, interval - elapsed))
+                if self._stop.is_set():
+                    return
                 with self._lock:
-                    if not self._cbs.get(wk) or wk in self._pending:
+                    if not self._callbacks or self._pending:
                         continue
-                    self._pending.add(wk)
-                QCoreApplication.postEvent(self, _XcbTickEvent(wk))
+                    self._pending = True
+                QCoreApplication.postEvent(self, QEvent(_VSYNC_EVENT))
 
-    def event(self, ev: QEvent) -> bool:
-        if ev.type() == _VSYNC_EVENT and isinstance(ev, _XcbTickEvent):
-            with self._lock:
-                self._pending.discard(ev.wk)
-                cbs = list(self._cbs.get(ev.wk, ()))
+        def event(self, ev: QEvent) -> bool:
+            if ev.type() == _VSYNC_EVENT:
+                with self._lock:
+                    self._pending, cbs = False, list(self._callbacks)
+                now = time.perf_counter()
+                for cb in cbs:
+                    cb(now)
+                return True
+            return super().event(ev)
+
+    globals()["_Win32DwmDriver"] = _Win32DwmDriver
+    return _Win32DwmDriver
+
+
+def _loadXcbBackend() -> type[_VsyncDriverBase]:
+    if (cls := globals().get("_XcbDeadlineDriver")) is not None:
+        return cls
+
+    class _XcbTickEvent(QEvent):
+        def __init__(self, wk: int) -> None:
+            super().__init__(_VSYNC_EVENT)
+            self.wk = wk
+
+    class _XcbDeadlineDriver(_VsyncDriverBase):
+        """Linux X11 / generic fallback: per-window drift-free monotonic deadline pacer (next_t += 1/hz)."""
+
+        _MIN_HZ = 30.0
+
+        def __init__(self, parent: QObject | None = None) -> None:
+            super().__init__(parent)
+            self._cond, self._pending, self._stop, self._gen = threading.Condition(), set(), False, 0
+            self._thread = threading.Thread(target=self._loop, name="gd-vsync-xcb", daemon=True)
+            self._thread.start()
+
+        def _signalLocked(self) -> None:
+            self._gen += 1
+            self._cond.notify_all()
+
+        def setWindowRefreshRate(self, handle: QWindow | None, hz: float) -> None:
+            with self._cond:
+                super().setWindowRefreshRate(handle, hz)
+                self._signalLocked()
+
+        def removeWindow(self, handle: QWindow | int) -> None:
+            hid = handle if isinstance(handle, int) else id(handle)
+            with self._cond:
+                self._dropWindowCbs(hid)
+                self._pending.discard(hid)
+                self._signalLocked()
+
+        def register(self, cb: Callable[[float], None], window: QWidget | QWindow | None = None) -> None:
+            _, handle = _resolveWindow(window)
+            with self._cond:
+                if (emptied := self._bindCb(cb, id(handle) if handle is not None else 0)) is not None:
+                    self._pending.discard(emptied)
+                self._signalLocked()
+
+        def unregister(self, cb: Callable[[float], None]) -> None:
+            with self._cond:
+                if (emptied := self._unbindCb(cb)) is not None:
+                    self._pending.discard(emptied)
+
+        def requestStop(self) -> None:
+            with self._cond:
+                self._stop = True
+                self._signalLocked()
+
+        def shutdown(self) -> None:
+            with self._cond:
+                self._stop = True
+                self._cbs.clear()
+                self._cbWin.clear()
+                self._pending.clear()
+                self._signalLocked()
+            if self._thread.is_alive():
+                self._thread.join(timeout=0.1)
+
+        def _loop(self) -> None:
+            nextDue: dict[int, float] = {}
+            while True:
+                with self._cond:
+                    while not self._stop and not self._cbs:
+                        nextDue.clear()
+                        self._cond.wait()
+                    if self._stop:
+                        return
+                    rates = {wk: self._windowHz.get(wk, self._hz) for wk, cbs in self._cbs.items() if cbs}
+                    gen = self._gen
+                if not rates:
+                    continue
+                now = time.perf_counter()
+                for wk in list(nextDue):
+                    if wk not in rates:
+                        nextDue.pop(wk, None)
+                for wk, hz in rates.items():
+                    nextDue.setdefault(wk, now + 1.0 / hz)
+                if (rem := min(nextDue.values()) - now) > 0.0002:
+                    with self._cond:
+                        if not self._stop and self._gen == gen:
+                            self._cond.wait(timeout=rem)
+                        if self._stop:
+                            return
+                    now = time.perf_counter()
+                for wk, hz in rates.items():
+                    if (due := nextDue.get(wk)) is not None and due <= now + 0.0003:
+                        interval = 1.0 / hz
+                        nxt = due + interval
+                        nextDue[wk] = nxt if nxt > now else (now + interval)
+                        with self._cond:
+                            if self._stop:
+                                return
+                            if not self._cbs.get(wk) or wk in self._pending:
+                                continue
+                            self._pending.add(wk)
+                        QCoreApplication.postEvent(self, _XcbTickEvent(wk))
+
+        def event(self, ev: QEvent) -> bool:
+            if ev.type() == _VSYNC_EVENT and isinstance(ev, _XcbTickEvent):
+                with self._cond:
+                    self._pending.discard(ev.wk)
+                    cbs = list(self._cbs.get(ev.wk, ()))
+                now = time.perf_counter()
+                for cb in cbs:
+                    cb(now)
+                return True
+            return super().event(ev)
+
+    globals().update(_XcbTickEvent=_XcbTickEvent, _XcbDeadlineDriver=_XcbDeadlineDriver)
+    return _XcbDeadlineDriver
+
+
+def _loadUpdateRequestBackend() -> type[_VsyncDriverBase]:
+    if (cls := globals().get("_UpdateRequestDriver")) is not None:
+        return cls
+
+    class _UpdateRequestDriver(_VsyncDriverBase):
+        """Compositor-driven QWindow.requestUpdate() pacer (Linux Wayland & macOS <14 fallback)."""
+
+        def __init__(self, parent: QObject | None = None) -> None:
+            super().__init__(parent)
+            self._handles: dict[int, QWindow] = {}
+            self._pendingUpdate: set[int] = set()
+            self._deferred: set[int] = set()
+            self._lastTick: dict[int, float] = {}
+            self._closed = False
+
+        def _arm(self, hid: int, handle: QWindow) -> None:
+            if not self._closed and hid not in self._pendingUpdate and isValid(handle):
+                self._pendingUpdate.add(hid)
+                handle.requestUpdate()
+
+        def _deferArm(self, hid: int, handle: QWindow) -> None:
+            if self._closed or hid in self._deferred:
+                return
+            self._deferred.add(hid)
+            ms = max(4, round(1000.0 / self._windowHz.get(hid, self._hz)))
+            QTimer.singleShot(ms, lambda h=hid, w=handle: self._onDeferredArm(h, w))
+
+        def _onDeferredArm(self, hid: int, handle: QWindow) -> None:
+            if not isValid(self) or self._closed:
+                return
+            self._deferred.discard(hid)
+            if self._cbs.get(hid) and hid not in self._pendingUpdate and isValid(handle):
+                self._arm(hid, handle)
+
+        def register(self, cb: Callable[[float], None], window: QWidget | QWindow | None = None) -> None:
+            tlw, handle = _resolveWindow(window)
+            if handle is None or self._closed:
+                return
+            hid = id(handle)
+            if hid not in self._handles:
+                self._handles[hid] = handle
+                handle.installEventFilter(self)
+                self._watchWindow(hid, handle)
+            if tlw is not None:
+                self._tlws[hid] = tlw
+            if (emptied := self._bindCb(cb, hid)) is not None:
+                self._lastTick.pop(emptied, None)
+            if hid not in self._pendingUpdate and hid not in self._deferred:
+                self._arm(hid, handle)
+
+        def unregister(self, cb: Callable[[float], None]) -> None:
+            if (emptied := self._unbindCb(cb)) is not None:
+                self._lastTick.pop(emptied, None)
+
+        def removeWindow(self, handle: QWindow | int) -> None:
+            hid = handle if isinstance(handle, int) else id(handle)
+            self._unwatchWindow(hid)
+            if (h := self._handles.pop(hid, None)) is not None and isValid(h):
+                h.removeEventFilter(self)
+            self._dropWindowCbs(hid)
+            self._pendingUpdate.discard(hid)
+            self._deferred.discard(hid)
+            self._lastTick.pop(hid, None)
+
+        def shutdown(self) -> None:
+            self._closed = True
+            for hid in {*self._handles, *self._allWindowIds()}:
+                self.removeWindow(hid)
+
+        def eventFilter(self, obj: QObject, ev: QEvent) -> bool:
+            if not self._pendingUpdate and not self._cbs:
+                return False
+            et = ev.type()
+            if et == _EVT_UPDATE_REQ:
+                hid = id(obj)
+                if hid not in self._pendingUpdate:
+                    return False
+                self._pendingUpdate.discard(hid)
+                now, prev = time.perf_counter(), self._lastTick.get(hid, 0.0)
+                self._lastTick[hid] = now
+                for cb in list(self._cbs.get(hid, ())):
+                    cb(now)
+                self._flushWindowUpdate(hid)
+                if self._cbs.get(hid) and isValid(obj):
+                    (self._deferArm if (prev > 0.0 and (now - prev) < 0.001) else self._arm)(hid, obj)  # type: ignore[arg-type]
+                return False
+            if et == _EVT_EXPOSE:
+                hid = id(obj)
+                if self._cbs.get(hid) and hid not in self._pendingUpdate and isValid(obj) and obj.isExposed():
+                    self._arm(hid, obj)  # type: ignore[arg-type]
+            return False
+
+    globals()["_UpdateRequestDriver"] = _UpdateRequestDriver
+    return _UpdateRequestDriver
+
+
+def _loadMacBackend() -> type[_VsyncDriverBase]:
+    if (cls := globals().get("_MacDisplayLinkDriver")) is not None:
+        return cls
+    import ctypes
+
+    _MAC_NOTIFY_EVENT = QEvent.Type(QEvent.registerEventType())
+
+    class _CAFrameRateRange(ctypes.Structure):
+        _fields_ = [("minimum", ctypes.c_float), ("maximum", ctypes.c_float), ("preferred", ctypes.c_float)]
+
+    class _CGPoint(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+    class _CGSize(ctypes.Structure):
+        _fields_ = [("width", ctypes.c_double), ("height", ctypes.c_double)]
+
+    class _CGRect(ctypes.Structure):
+        _fields_ = [("origin", _CGPoint), ("size", _CGSize)]
+
+    def _macSelectFrameRateRange(
+        isBuiltin: bool, maxFps: float, isVrr: bool, lowPower: bool
+    ) -> tuple[float, float, float]:
+        if lowPower:
+            hi = min(60.0, max(30.0, maxFps))
+            return (30.0, hi, hi)
+        if isBuiltin and maxFps >= 120.0 and isVrr:
+            return (80.0, 120.0, 120.0)
+        if not isBuiltin and isVrr:
+            return (min(60.0, maxFps), maxFps, maxFps)
+        fps = _clampHz(maxFps)
+        return (fps, fps, fps)
+
+    class _MacObjC:
+        """Lazy ARM64/x86_64 ABI-safe ctypes ObjC bridge for macOS 14+ CADisplayLink & UTType PNG icons."""
+
+        def __init__(self) -> None:
+            c_vp, c_b, c_d = ctypes.c_void_p, ctypes.c_bool, ctypes.c_double
+            c_l, c_ul, c_u32 = ctypes.c_long, ctypes.c_ulong, ctypes.c_uint32
+            self._objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+            self._foundation = ctypes.CDLL("/System/Library/Frameworks/Foundation.framework/Foundation")
+            self._appkit = ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+            self._cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+            try:
+                self._ut = ctypes.CDLL("/System/Library/Frameworks/UniformTypeIdentifiers.framework/UniformTypeIdentifiers")
+            except OSError:
+                self._ut = None
+
+            self._objc.objc_getClass.argtypes, self._objc.objc_getClass.restype = [ctypes.c_char_p], c_vp
+            self._objc.sel_registerName.argtypes, self._objc.sel_registerName.restype = [ctypes.c_char_p], c_vp
+            self._objc.objc_allocateClassPair.argtypes, self._objc.objc_allocateClassPair.restype = [c_vp, ctypes.c_char_p, ctypes.c_size_t], c_vp
+            self._objc.class_addMethod.argtypes, self._objc.class_addMethod.restype = [c_vp, c_vp, c_vp, ctypes.c_char_p], c_b
+            self._objc.class_replaceMethod.argtypes, self._objc.class_replaceMethod.restype = [c_vp, c_vp, c_vp, ctypes.c_char_p], c_vp
+            self._objc.objc_registerClassPair.argtypes, self._objc.objc_registerClassPair.restype = [c_vp], None
+
+            self._cg.CGDisplayIsBuiltin.argtypes, self._cg.CGDisplayIsBuiltin.restype = [c_u32], c_u32
+            self._cg.CGDisplayCopyDisplayMode.argtypes, self._cg.CGDisplayCopyDisplayMode.restype = [c_u32], c_vp
+            self._cg.CGDisplayModeGetRefreshRate.argtypes, self._cg.CGDisplayModeGetRefreshRate.restype = [c_vp], c_d
+            self._cg.CGDisplayModeRelease.argtypes, self._cg.CGDisplayModeRelease.restype = [c_vp], None
+
+            addr = ctypes.cast(self._objc.objc_msgSend, c_vp).value
+            self.msg_id = ctypes.CFUNCTYPE(c_vp, c_vp, c_vp)(addr)
+            self.msg_id_id = ctypes.CFUNCTYPE(c_vp, c_vp, c_vp, c_vp)(addr)
+            self.msg_id_id_id = ctypes.CFUNCTYPE(c_vp, c_vp, c_vp, c_vp, c_vp)(addr)
+            self.msg_id_cstr = ctypes.CFUNCTYPE(c_vp, c_vp, c_vp, ctypes.c_char_p)(addr)
+            self.msg_id_ul_id = ctypes.CFUNCTYPE(c_vp, c_vp, c_vp, c_ul, c_vp)(addr)
+            self.msg_id_rect_id_id = ctypes.CFUNCTYPE(c_vp, c_vp, c_vp, ctypes.POINTER(_CGRect), c_vp, c_vp)(addr)
+            self.msg_bool = ctypes.CFUNCTYPE(c_b, c_vp, c_vp)(addr)
+            self.msg_bool_sel = ctypes.CFUNCTYPE(c_b, c_vp, c_vp, c_vp)(addr)
+            self.msg_void = ctypes.CFUNCTYPE(None, c_vp, c_vp)(addr)
+            self.msg_void_bool = ctypes.CFUNCTYPE(None, c_vp, c_vp, c_b)(addr)
+            self.msg_void_id = ctypes.CFUNCTYPE(None, c_vp, c_vp, c_vp)(addr)
+            self.msg_void_id_id = ctypes.CFUNCTYPE(None, c_vp, c_vp, c_vp, c_vp)(addr)
+            self.msg_void_obs = ctypes.CFUNCTYPE(None, c_vp, c_vp, c_vp, c_vp, c_vp, c_vp)(addr)
+            self.msg_void_range = ctypes.CFUNCTYPE(None, c_vp, c_vp, _CAFrameRateRange)(addr)
+            self.msg_dbl = ctypes.CFUNCTYPE(c_d, c_vp, c_vp)(addr)
+            self.msg_long = ctypes.CFUNCTYPE(c_l, c_vp, c_vp)(addr)
+            self.msg_ulong = ctypes.CFUNCTYPE(c_ul, c_vp, c_vp)(addr)
+            self.msg_u32 = ctypes.CFUNCTYPE(c_u32, c_vp, c_vp)(addr)
+
+            self._sels: dict[bytes, int] = {}
+            self.commonModes = c_vp.in_dll(self._foundation, "NSRunLoopCommonModes").value
+            self.powerNotif = c_vp.in_dll(self._foundation, "NSProcessInfoPowerStateDidChangeNotification").value
+            self.screenNotif = c_vp.in_dll(self._appkit, "NSApplicationDidChangeScreenParametersNotification").value
+            self._targetCls = self._registerTargetClass()
+            self.target = self.msg_id(self.msg_id(self._targetCls, self.sel(b"alloc")), self.sel(b"init"))
+            pool = self.msg_id(self.msg_id(self.cls(b"NSAutoreleasePool"), self.sel(b"alloc")), self.sel(b"init"))
+            try:
+                self._screenNumKey = self.msg_id(self.nsstr("NSScreenNumber"), self.sel(b"retain"))
+            finally:
+                if pool:
+                    self.msg_void(pool, self.sel(b"drain"))
+
+        def cls(self, name: bytes) -> int:
+            return self._objc.objc_getClass(name) or 0
+
+        def sel(self, name: bytes) -> int:
+            if (s := self._sels.get(name)) is None:
+                s = self._objc.sel_registerName(name)
+                self._sels[name] = s
+            return s
+
+        def nsstr(self, text: str) -> int:
+            return self.msg_id_cstr(self.cls(b"NSString"), self.sel(b"stringWithUTF8String:"), text.encode("utf-8"))
+
+        def _registerTargetClass(self) -> int:
+            impType = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+
+            @impType
+            def _onTick(_self: int, _cmd: int, link: int) -> None:
+                if (cb := _MAC_DISPATCH.get(int(link))) is not None:
+                    cb(int(link))
+
+            @impType
+            def _onNotify(_self: int, _cmd: int, _note: int) -> None:
+                with _MAC_NOTIFY_LOCK:
+                    for cb in _MAC_NOTIFY_CB:
+                        cb()
+
+            self._imps = (_onTick, _onNotify)
+            tickPtr = ctypes.cast(_onTick, ctypes.c_void_p).value
+            notePtr = ctypes.cast(_onNotify, ctypes.c_void_p).value
+            name = b"GDVsyncDisplayLinkTarget"
+            if (targetCls := self.cls(name)):
+                self._objc.class_replaceMethod(targetCls, self.sel(b"onTick:"), tickPtr, b"v@:@")
+                self._objc.class_replaceMethod(targetCls, self.sel(b"onNotify:"), notePtr, b"v@:@")
+                return targetCls
+            targetCls = self._objc.objc_allocateClassPair(self.cls(b"NSObject"), name, 0)
+            self._objc.class_addMethod(targetCls, self.sel(b"onTick:"), tickPtr, b"v@:@")
+            self._objc.class_addMethod(targetCls, self.sel(b"onNotify:"), notePtr, b"v@:@")
+            self._objc.objc_registerClassPair(targetCls)
+            return targetCls
+
+        def supportsWindowDisplayLink(self) -> bool:
+            nsWinCls = self.cls(b"NSWindow")
+            return bool(nsWinCls and self.msg_bool_sel(
+                nsWinCls, self.sel(b"instancesRespondToSelector:"), self.sel(b"displayLinkWithTarget:selector:")
+            ))
+
+        def isLowPowerMode(self) -> bool:
+            procInfo = self.msg_id(self.cls(b"NSProcessInfo"), self.sel(b"processInfo"))
+            return bool(procInfo and self.msg_bool(procInfo, self.sel(b"isLowPowerModeEnabled")))
+
+        def nsWindowForWidget(self, tlw: QWidget) -> int:
+            nsView = int(tlw.winId())
+            return int(self.msg_id(nsView, self.sel(b"window")) or 0) if nsView else 0
+
+        def probeWindowDisplay(self, nsWin: int, fallbackHz: float) -> tuple[bool, float, bool, float]:
+            """Returns (isBuiltin, maxFps, isVrr, exactHz) for nsWin's current NSScreen."""
+            screen = self.msg_id(nsWin, self.sel(b"screen"))
+            if not screen:
+                return False, fallbackHz, False, fallbackHz
+            isBuiltin, modeHz = False, 0.0
+            if (desc := self.msg_id(screen, self.sel(b"deviceDescription"))) and (num := self.msg_id_id(desc, self.sel(b"objectForKey:"), self._screenNumKey)):
+                did = int(self.msg_u32(num, self.sel(b"unsignedIntValue")))
+                isBuiltin = bool(self._cg.CGDisplayIsBuiltin(did))
+                if (mode := self._cg.CGDisplayCopyDisplayMode(did)):
+                    try:
+                        modeHz = float(self._cg.CGDisplayModeGetRefreshRate(mode))
+                    finally:
+                        self._cg.CGDisplayModeRelease(mode)
+            maxFps = float(self.msg_long(screen, self.sel(b"maximumFramesPerSecond")))
+            minInt = float(self.msg_dbl(screen, self.sel(b"minimumRefreshInterval")))
+            maxInt = float(self.msg_dbl(screen, self.sel(b"maximumRefreshInterval")))
+            isVrr = minInt > 0.0 and maxInt > minInt + 1e-4
+            exactHz = modeHz if modeHz > 1.0 else (1.0 / minInt if minInt > 0.0 else (maxFps if maxFps > 1.0 else fallbackHz))
+            return isBuiltin, maxFps if maxFps > 1.0 else exactHz, isVrr, _clampHz(exactHz)
+
+        def createDisplayLink(self, nsWin: int) -> int:
+            link = self.msg_id_id_id(nsWin, self.sel(b"displayLinkWithTarget:selector:"), self.target, self.sel(b"onTick:"))
+            if not link:
+                return 0
+            self.msg_id(link, self.sel(b"retain"))
+            self.msg_void_bool(link, self.sel(b"setPaused:"), True)
+            runLoop = self.msg_id(self.cls(b"NSRunLoop"), self.sel(b"mainRunLoop"))
+            self.msg_void_id_id(link, self.sel(b"addToRunLoop:forMode:"), runLoop, self.commonModes)
+            return int(link)
+
+        def setLinkPaused(self, link: int, paused: bool) -> None:
+            self.msg_void_bool(link, self.sel(b"setPaused:"), paused)
+
+        def setLinkRange(self, link: int, lo: float, hi: float, pref: float) -> None:
+            self.msg_void_range(link, self.sel(b"setPreferredFrameRateRange:"), _CAFrameRateRange(lo, hi, pref))
+
+        def linkDuration(self, link: int) -> float:
+            ts, targetTs = float(self.msg_dbl(link, self.sel(b"timestamp"))), float(self.msg_dbl(link, self.sel(b"targetTimestamp")))
+            return targetTs - ts if targetTs > ts else 0.0
+
+        def invalidateLink(self, link: int) -> None:
+            self.msg_void(link, self.sel(b"invalidate"))
+            self.msg_void(link, self.sel(b"release"))
+
+        def registerObservers(self) -> None:
+            if (center := self.msg_id(self.cls(b"NSNotificationCenter"), self.sel(b"defaultCenter"))):
+                for name in (self.powerNotif, self.screenNotif):
+                    if name:
+                        self.msg_void_obs(center, self.sel(b"addObserver:selector:name:object:"), self.target, self.sel(b"onNotify:"), name, None)
+
+        def removeObservers(self) -> None:
+            if (center := self.msg_id(self.cls(b"NSNotificationCenter"), self.sel(b"defaultCenter"))):
+                self.msg_void_id(center, self.sel(b"removeObserver:"), self.target)
+
+        def extIconPng(self, ext: str, px: int) -> bytes | None:
+            utCls, wsCls, repCls = self.cls(b"UTType"), self.cls(b"NSWorkspace"), self.cls(b"NSBitmapImageRep")
+            if not (utCls and wsCls and repCls):
+                return None
+            pool = self.msg_id(self.msg_id(self.cls(b"NSAutoreleasePool"), self.sel(b"alloc")), self.sel(b"init"))
+            try:
+                if not (ut := self.msg_id_id(utCls, self.sel(b"typeWithFilenameExtension:"), self.nsstr(ext))):
+                    return None
+                if not (nsImg := self.msg_id_id(self.msg_id(wsCls, self.sel(b"sharedWorkspace")), self.sel(b"iconForContentType:"), ut)):
+                    return None
+                rect = _CGRect(_CGPoint(0.0, 0.0), _CGSize(float(px), float(px)))
+                if not (cgImg := self.msg_id_rect_id_id(nsImg, self.sel(b"CGImageForProposedRect:context:hints:"), ctypes.byref(rect), None, None)):
+                    return None
+                if not (rep := self.msg_id_id(self.msg_id(repCls, self.sel(b"alloc")), self.sel(b"initWithCGImage:"), cgImg)):
+                    return None
+                try:
+                    emptyDict = self.msg_id(self.cls(b"NSDictionary"), self.sel(b"dictionary"))
+                    if not (data := self.msg_id_ul_id(rep, self.sel(b"representationUsingType:properties:"), 4, emptyDict)):
+                        return None
+                    length, ptr = int(self.msg_ulong(data, self.sel(b"length"))), self.msg_id(data, self.sel(b"bytes"))
+                    return ctypes.string_at(ptr, length) if (ptr and length > 0) else None
+                finally:
+                    self.msg_void(rep, self.sel(b"release"))
+            finally:
+                if pool:
+                    self.msg_void(pool, self.sel(b"drain"))
+
+    def _getMacObjC() -> _MacObjC | None:
+        global _MAC_OBJC, _MAC_OBJC_PROBED
+        if _MAC_OBJC_PROBED:
+            return _MAC_OBJC
+        _MAC_OBJC_PROBED = True
+        if _IS_DARWIN:
+            with suppress(OSError, AttributeError, ValueError):
+                _MAC_OBJC = _MacObjC()
+        return _MAC_OBJC
+
+    def _macExtIconPixmapImpl(ext: str, dpr: float) -> QPixmap | None:
+        if (objc := _getMacObjC()) is None:
+            return None
+        px = max(1, _qRound(48 * dpr))
+        try:
+            raw = objc.extIconPng(ext, px)
+        except Exception:
+            return None
+        pm = QPixmap()
+        if not raw or not pm.loadFromData(raw, "PNG") or pm.isNull():
+            return None
+        if pm.width() != px or pm.height() != px:
+            pm = pm.scaled(px, px, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        pm.setDevicePixelRatio(dpr)
+        return pm
+
+    class _MacDisplayLinkDriver(_VsyncDriverBase):
+        """macOS 14+ per-NSWindow CADisplayLink pacer with ProMotion, Low Power Mode & external display tuning."""
+
+        @classmethod
+        def isAvailable(cls) -> bool:
+            objc = _getMacObjC()
+            return objc is not None and objc.supportsWindowDisplayLink()
+
+        def __init__(self, parent: QObject | None = None, *, objc: Any = None) -> None:
+            super().__init__(parent)
+            self._objc = objc if objc is not None else _getMacObjC()
+            self._links: dict[int, int] = {}
+            self._nsWins: dict[int, int] = {}
+            self._budgetMs: dict[int, float] = {}
+            self._lastRange: dict[int, tuple[float, float, float]] = {}
+            self._closed, self._notifySlot = False, self._postNotify
+            if self._objc is not None:
+                with _MAC_NOTIFY_LOCK:
+                    wasEmpty = not _MAC_NOTIFY_CB
+                    _MAC_NOTIFY_CB.append(self._notifySlot)
+                if wasEmpty:
+                    self._objc.registerObservers()
+
+        def _postNotify(self) -> None:
+            if not self._closed and QCoreApplication.instance() is not None:
+                with suppress(RuntimeError):
+                    QCoreApplication.postEvent(self, QEvent(_MAC_NOTIFY_EVENT))
+
+        def event(self, ev: QEvent) -> bool:
+            if ev.type() == _MAC_NOTIFY_EVENT:
+                if not self._closed:
+                    self._refreshAllTuning()
+                return True
+            return super().event(ev)
+
+        def frameBudgetMsForId(self, hid: int) -> float:
+            return self._budgetMs[hid] if (hid and hid in self._budgetMs) else super().frameBudgetMsForId(hid)
+
+        def setWindowRefreshRate(self, handle: QWindow | None, hz: float) -> None:
+            super().setWindowRefreshRate(handle, hz)
+            if handle is not None:
+                self._applyDisplayTuning(id(handle))
+
+        def _applyDisplayTuning(self, hid: int) -> None:
+            link, nsWin = self._links.get(hid), self._nsWins.get(hid)
+            if not (self._objc and link and nsWin):
+                return
+            isBuiltin, maxFps, isVrr, exactHz = self._objc.probeWindowDisplay(nsWin, self._windowHz.get(hid, self._hz))
+            lowPower = self._objc.isLowPowerMode()
+            rng = _macSelectFrameRateRange(isBuiltin, maxFps, isVrr, lowPower)
+            effHz = min(exactHz, rng[1]) if lowPower else exactHz
+            self._windowHz[hid] = effHz
+            if self._lastRange.get(hid) != rng or hid not in self._budgetMs:
+                self._lastRange[hid], self._budgetMs[hid] = rng, 1000.0 / effHz
+            self._objc.setLinkRange(link, *rng)
+
+        def _refreshAllTuning(self) -> None:
+            for hid in list(self._links):
+                self._applyDisplayTuning(hid)
+
+        def _ensureLink(self, hid: int, tlw: QWidget) -> int:
+            if (link := self._links.get(hid)):
+                return link
+            if self._objc is None or not isValid(tlw) or not (nsWin := self._objc.nsWindowForWidget(tlw)):
+                return 0
+            if not (link := self._objc.createDisplayLink(nsWin)):
+                return 0
+            self._links[hid], self._nsWins[hid] = link, nsWin
+            _MAC_DISPATCH[link] = lambda lp, h=hid: self._onLinkTick(h, lp)
+            self._applyDisplayTuning(hid)
+            return link
+
+        def _onLinkTick(self, hid: int, link: int) -> None:
+            if not (cbs := list(self._cbs.get(hid, ()))):
+                if self._objc is not None:
+                    self._objc.setLinkPaused(link, True)
+                return
+            if self._objc is not None and 0.002 <= (dt := self._objc.linkDuration(link)) <= 0.1:
+                ms = dt * 1000.0
+                self._budgetMs[hid] = self._budgetMs.get(hid, ms) * 0.7 + ms * 0.3
             now = time.perf_counter()
             for cb in cbs:
                 cb(now)
-            return True
-        return super().event(ev)
+            self._flushWindowUpdate(hid)
 
-
-class _UpdateRequestDriver(_VsyncDriverBase):
-    """Compositor-driven QWindow.requestUpdate() pacer (Linux Wayland & macOS <14 fallback)."""
-
-    def __init__(self, parent: QObject | None = None) -> None:
-        super().__init__(parent)
-        self._cbs: dict[int, set[Callable[[float], None]]] = {}
-        self._cbWin: dict[Callable[[float], None], int] = {}
-        self._tlws: dict[int, QWidget] = {}
-        self._handles: dict[int, QWindow] = {}
-        self._pendingUpdate: set[int] = set()
-        self._deferred: set[int] = set()
-        self._lastTick: dict[int, float] = {}
-        self._orphanCbs: set[Callable[[float], None]] = set()
-        self._orphanTimer = QTimer(self, timeout=self._onOrphanTick)
-
-    def _arm(self, hid: int, handle: QWindow) -> None:
-        if hid in self._pendingUpdate or not isValid(handle):
-            return
-        self._pendingUpdate.add(hid)
-        handle.requestUpdate()
-
-    def _deferArm(self, hid: int, handle: QWindow) -> None:
-        if hid in self._deferred:
-            return
-        self._deferred.add(hid)
-        ms = max(4, round(1000.0 / self._windowHz.get(hid, self._hz)))
-        QTimer.singleShot(ms, lambda h=hid, w=handle: self._onDeferredArm(h, w))
-
-    def _onDeferredArm(self, hid: int, handle: QWindow) -> None:
-        self._deferred.discard(hid)
-        if self._cbs.get(hid) and hid not in self._pendingUpdate and isValid(handle):
-            self._arm(hid, handle)
-
-    def _onOrphanTick(self) -> None:
-        if not self._orphanCbs:
-            self._orphanTimer.stop()
-            return
-        now = time.perf_counter()
-        for cb in list(self._orphanCbs):
-            cb(now)
-
-    def register(self, cb: Callable[[float], None], window: QWidget | QWindow | None = None) -> None:
-        tlw, handle = _resolveWindow(window)
-        if handle is None:
-            self._orphanCbs.add(cb)
-            if not self._orphanTimer.isActive():
-                self._orphanTimer.start(max(4, round(1000.0 / self._hz)))
-            return
-        hid = id(handle)
-        if hid not in self._handles:
-            self._handles[hid] = handle
-            handle.installEventFilter(self)
-            handle.destroyed.connect(lambda *_, h=hid: self.removeWindow(h))
-        if tlw is not None:
+        def register(self, cb: Callable[[float], None], window: QWidget | QWindow | None = None) -> None:
+            tlw, handle = _resolveWindow(window)
+            if tlw is None or handle is None or self._closed:
+                return
+            hid = id(handle)
             self._tlws[hid] = tlw
-        if (old := self._cbWin.get(cb)) is not None and old != hid:
-            if (s := self._cbs.get(old)) is not None:
-                s.discard(cb)
-        self._cbWin[cb] = hid
-        self._cbs.setdefault(hid, set()).add(cb)
-        if hid not in self._pendingUpdate and hid not in self._deferred:
-            self._arm(hid, handle)
+            self._watchWindow(hid, handle)
+            if (emptied := self._bindCb(cb, hid)) is not None and (oldLink := self._links.get(emptied)) and self._objc is not None:
+                self._objc.setLinkPaused(oldLink, True)
+            if (link := self._ensureLink(hid, tlw)) and self._objc is not None:
+                self._objc.setLinkPaused(link, False)
 
-    def unregister(self, cb: Callable[[float], None]) -> None:
-        self._orphanCbs.discard(cb)
-        if not self._orphanCbs and self._orphanTimer.isActive():
-            self._orphanTimer.stop()
-        if (hid := self._cbWin.pop(cb, None)) is not None:
-            if (s := self._cbs.get(hid)) is not None:
-                s.discard(cb)
-                if not s:
-                    self._cbs.pop(hid, None)
-                    self._lastTick.pop(hid, None)
-
-    def removeWindow(self, handle: QWindow | int) -> None:
-        hid = handle if isinstance(handle, int) else id(handle)
-        if (h := self._handles.pop(hid, None)) is not None and isValid(h):
-            h.removeEventFilter(self)
-        for cb in self._cbs.pop(hid, ()):
-            self._cbWin.pop(cb, None)
-        self._tlws.pop(hid, None)
-        self._windowHz.pop(hid, None)
-        self._pendingUpdate.discard(hid)
-        self._deferred.discard(hid)
-        self._lastTick.pop(hid, None)
-
-    def shutdown(self) -> None:
-        self._orphanCbs.clear()
-        self._orphanTimer.stop()
-        for hid in list(self._handles):
-            self.removeWindow(hid)
-
-    def eventFilter(self, obj: QObject, ev: QEvent) -> bool:
-        et = ev.type()
-        if et == QEvent.Type.UpdateRequest:
-            hid = id(obj)
-            if hid not in self._pendingUpdate:
-                return False
-            self._pendingUpdate.discard(hid)
-            now = time.perf_counter()
-            prev = self._lastTick.get(hid, 0.0)
-            self._lastTick[hid] = now
-            for cb in list(self._cbs.get(hid, ())):
-                cb(now)
-            tlw = self._tlws.get(hid)
-            if tlw is not None and isValid(tlw):
-                QCoreApplication.sendPostedEvents(tlw, QEvent.Type.UpdateRequest)
-            if self._cbs.get(hid) and isValid(obj):
-                if prev > 0.0 and (now - prev) < 0.001:
-                    self._deferArm(hid, obj)  # type: ignore[arg-type]
-                else:
-                    self._arm(hid, obj)  # type: ignore[arg-type]
-            return True
-        if et == QEvent.Type.Expose:
-            hid = id(obj)
-            if self._cbs.get(hid) and hid not in self._pendingUpdate and isValid(obj) and obj.isExposed():
-                self._arm(hid, obj)  # type: ignore[arg-type]
-            return False
-        return False
-
-
-class _MacDisplayLinkDriver(_VsyncDriverBase):
-    """macOS 14+ per-NSWindow CADisplayLink pacer with ProMotion, Low Power Mode & external display tuning."""
-
-    selectFrameRateRange = staticmethod(_macSelectFrameRateRange)
-
-    @classmethod
-    def isAvailable(cls) -> bool:
-        objc = _getMacObjC()
-        return objc is not None and objc.supportsWindowDisplayLink()
-
-    def __init__(self, parent: QObject | None = None, *, objc: Any = None) -> None:
-        super().__init__(parent)
-        self._objc = objc if objc is not None else _getMacObjC()
-        self._cbs: dict[int, set[Callable[[float], None]]] = {}
-        self._cbWin: dict[Callable[[float], None], int] = {}
-        self._tlws: dict[int, QWidget] = {}
-        self._links: dict[int, int] = {}
-        self._nsWins: dict[int, int] = {}
-        self._watchedHandles: set[int] = set()
-        self._budgetMs: dict[int, float] = {}
-        self._lastRange: dict[int, tuple[float, float, float]] = {}
-        self._notifySlot = self._refreshAllTuning
-        if self._objc is not None:
-            wasEmpty = not _MAC_NOTIFY_CB
-            _MAC_NOTIFY_CB.append(self._notifySlot)
-            if wasEmpty:
-                self._objc.registerObservers()
-
-    def frameBudgetMsFor(self, window: QWidget | QWindow | None = None) -> float:
-        _, handle = _resolveWindow(window)
-        if handle is not None and (b := self._budgetMs.get(id(handle))) is not None:
-            return b
-        return super().frameBudgetMsFor(window)
-
-    def setWindowRefreshRate(self, handle: QWindow | None, hz: float) -> None:
-        super().setWindowRefreshRate(handle, hz)
-        if handle is not None:
-            self._applyDisplayTuning(id(handle))
-
-    def _applyDisplayTuning(self, hid: int) -> tuple[float, float, float] | None:
-        link, nsWin = self._links.get(hid), self._nsWins.get(hid)
-        if not (self._objc and link and nsWin):
-            return None
-        fallback = self._windowHz.get(hid, self._hz)
-        isBuiltin, maxFps, isVrr, exactHz = self._objc.probeWindowDisplay(nsWin, fallback)
-        lowPower = self._objc.isLowPowerMode()
-        rng = _macSelectFrameRateRange(isBuiltin, maxFps, isVrr, lowPower)
-        effHz = min(exactHz, rng[1]) if lowPower else exactHz
-        self._windowHz[hid] = effHz
-        if self._lastRange.get(hid) != rng or hid not in self._budgetMs:
-            self._lastRange[hid] = rng
-            self._budgetMs[hid] = 1000.0 / effHz
-        self._objc.setLinkRange(link, *rng)
-        return rng
-
-    def _refreshAllTuning(self) -> None:
-        for hid in list(self._links):
-            self._applyDisplayTuning(hid)
-
-    def _ensureLink(self, hid: int, tlw: QWidget) -> int:
-        if (link := self._links.get(hid)):
-            return link
-        if self._objc is None or not isValid(tlw):
-            return 0
-        nsWin = self._objc.nsWindowForWidget(tlw)
-        if not nsWin:
-            return 0
-        link = self._objc.createDisplayLink(nsWin)
-        if not link:
-            return 0
-        self._links[hid], self._nsWins[hid] = link, nsWin
-        _MAC_DISPATCH[link] = lambda lp, h=hid: self._onLinkTick(h, lp)
-        self._applyDisplayTuning(hid)
-        return link
-
-    def _onLinkTick(self, hid: int, link: int) -> None:
-        cbs = list(self._cbs.get(hid, ()))
-        if not cbs:
-            if self._objc is not None:
+        def unregister(self, cb: Callable[[float], None]) -> None:
+            if (emptied := self._unbindCb(cb)) is not None and (link := self._links.get(emptied)) and self._objc is not None:
                 self._objc.setLinkPaused(link, True)
-            return
-        if self._objc is not None and 0.002 <= (dt := self._objc.linkDuration(link)) <= 0.1:
-            ms = dt * 1000.0
-            self._budgetMs[hid] = self._budgetMs.get(hid, ms) * 0.7 + ms * 0.3
-        now = time.perf_counter()
-        for cb in cbs:
-            cb(now)
-        tlw = self._tlws.get(hid)
-        if tlw is not None and isValid(tlw):
-            QCoreApplication.sendPostedEvents(tlw, QEvent.Type.UpdateRequest)
 
-    def register(self, cb: Callable[[float], None], window: QWidget | QWindow | None = None) -> None:
-        tlw, handle = _resolveWindow(window)
-        if tlw is None or handle is None:
-            return
-        hid = id(handle)
-        self._tlws[hid] = tlw
-        if hid not in self._watchedHandles:
-            self._watchedHandles.add(hid)
-            handle.destroyed.connect(lambda *_, h=hid: self.removeWindow(h))
-        if (old := self._cbWin.get(cb)) is not None and old != hid:
-            if (s := self._cbs.get(old)) is not None:
-                s.discard(cb)
-                if not s and (oldLink := self._links.get(old)) and self._objc is not None:
-                    self._objc.setLinkPaused(oldLink, True)
-        self._cbWin[cb] = hid
-        self._cbs.setdefault(hid, set()).add(cb)
-        if (link := self._ensureLink(hid, tlw)) and self._objc is not None:
-            self._applyDisplayTuning(hid)
-            self._objc.setLinkPaused(link, False)
+        def removeWindow(self, handle: QWindow | int) -> None:
+            hid = handle if isinstance(handle, int) else id(handle)
+            self._unwatchWindow(hid)
+            if (link := self._links.pop(hid, 0)):
+                _MAC_DISPATCH.pop(link, None)
+                if self._objc is not None:
+                    self._objc.invalidateLink(link)
+            self._dropWindowCbs(hid)
+            self._nsWins.pop(hid, None)
+            self._budgetMs.pop(hid, None)
+            self._lastRange.pop(hid, None)
 
-    def unregister(self, cb: Callable[[float], None]) -> None:
-        if (hid := self._cbWin.pop(cb, None)) is not None:
-            if (s := self._cbs.get(hid)) is not None:
-                s.discard(cb)
-                if not s:
-                    self._cbs.pop(hid, None)
-                    if (link := self._links.get(hid)) and self._objc is not None:
-                        self._objc.setLinkPaused(link, True)
-
-    def removeWindow(self, handle: QWindow | int) -> None:
-        hid = handle if isinstance(handle, int) else id(handle)
-        if (link := self._links.pop(hid, 0)):
-            _MAC_DISPATCH.pop(link, None)
-            if self._objc is not None:
-                self._objc.invalidateLink(link)
-        for cb in self._cbs.pop(hid, ()):
-            self._cbWin.pop(cb, None)
-        self._tlws.pop(hid, None)
-        self._nsWins.pop(hid, None)
-        self._watchedHandles.discard(hid)
-        self._windowHz.pop(hid, None)
-        self._budgetMs.pop(hid, None)
-        self._lastRange.pop(hid, None)
-
-    def shutdown(self) -> None:
-        if self._notifySlot in _MAC_NOTIFY_CB:
-            _MAC_NOTIFY_CB.remove(self._notifySlot)
-            if not _MAC_NOTIFY_CB and self._objc is not None:
+        def shutdown(self) -> None:
+            self._closed = True
+            with _MAC_NOTIFY_LOCK:
+                removeObs = self._notifySlot in _MAC_NOTIFY_CB and (_MAC_NOTIFY_CB.remove(self._notifySlot) is None) and not _MAC_NOTIFY_CB
+            if removeObs and self._objc is not None:
                 self._objc.removeObservers()
-        for hid in list(self._links):
-            self.removeWindow(hid)
+            for hid in {*self._links, *self._allWindowIds()}:
+                self.removeWindow(hid)
+
+    globals().update(
+        _CAFrameRateRange=_CAFrameRateRange, _CGPoint=_CGPoint, _CGSize=_CGSize, _CGRect=_CGRect,
+        _MAC_NOTIFY_EVENT=_MAC_NOTIFY_EVENT, _macSelectFrameRateRange=_macSelectFrameRateRange,
+        _MacObjC=_MacObjC, _getMacObjC=_getMacObjC, _macExtIconPixmapImpl=_macExtIconPixmapImpl,
+        _MacDisplayLinkDriver=_MacDisplayLinkDriver,
+    )
+    return _MacDisplayLinkDriver
 
 
-class _VsyncHub(QObject):
-    """Per-window cross-platform VSync hub dispatching to Win32 DWM, macOS CADisplayLink, Wayland, or X11."""
+def _macExtIconPixmap(ext: str, dpr: float) -> QPixmap | None:
+    if (fn := globals().get("_macExtIconPixmapImpl")) is None:
+        _loadMacBackend()
+        fn = globals()["_macExtIconPixmapImpl"]
+    return fn(ext, dpr)
 
-    def __init__(self, parent: QObject | None = None, *, driver: Any = None) -> None:
-        super().__init__(parent)
-        self._driver = driver if driver is not None else self._selectDriver()
 
-    def _selectDriver(self) -> Any:
-        if sys.platform == "win32":
-            return _Win32DwmDriver(self)
-        if sys.platform == "darwin":
-            if _MacDisplayLinkDriver.isAvailable():
-                try:
-                    return _MacDisplayLinkDriver(self)
-                except Exception:
-                    pass
-            return _UpdateRequestDriver(self)
-        if QGuiApplication.platformName().startswith("wayland"):
-            return _UpdateRequestDriver(self)
-        return _XcbDeadlineDriver(self)
+def _createVsyncHub(parent: QObject | None = None) -> _VsyncDriverBase:
+    if sys.platform == "win32":
+        return _loadWin32Backend()(parent)
+    if sys.platform == "darwin":
+        drvCls = _loadMacBackend()
+        return drvCls(parent) if drvCls.isAvailable() else _loadUpdateRequestBackend()(parent)
+    if QGuiApplication.platformName().startswith("wayland"):
+        return _loadUpdateRequestBackend()(parent)
+    return _loadXcbBackend()(parent)
 
-    @property
-    def driver(self) -> Any:
-        return self._driver
 
-    @property
-    def frameBudgetMs(self) -> float:
-        return self._driver.frameBudgetMs
-
-    def frameBudgetMsFor(self, window: QWidget | QWindow | None = None) -> float:
-        return self._driver.frameBudgetMsFor(window)
-
-    def setRefreshRate(self, hz: float) -> None:
-        self._driver.setRefreshRate(hz)
-
-    def setWindowRefreshRate(self, handle: QWindow | None, hz: float) -> None:
-        self._driver.setWindowRefreshRate(handle, hz)
-
-    def removeWindow(self, handle: QWindow | int) -> None:
-        self._driver.removeWindow(handle)
-
-    def register(self, cb: Callable[[float], None], window: QWidget | QWindow | None = None) -> None:
-        self._driver.register(cb, window)
-
-    def unregister(self, cb: Callable[[float], None]) -> None:
-        self._driver.unregister(cb)
-
-    def shutdown(self) -> None:
-        self._driver.shutdown()
+def __getattr__(name: str) -> Any:
+    for keys, loader in (
+        (("_Win32DwmDriver",), _loadWin32Backend),
+        (("_XcbTickEvent", "_XcbDeadlineDriver"), _loadXcbBackend),
+        (("_UpdateRequestDriver",), _loadUpdateRequestBackend),
+        (("_CAFrameRateRange", "_CGPoint", "_CGSize", "_CGRect", "_MAC_NOTIFY_EVENT",
+          "_macSelectFrameRateRange", "_MacObjC", "_getMacObjC", "_MacDisplayLinkDriver"), _loadMacBackend),
+    ):
+        if name in keys:
+            loader()
+            return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class _VsyncOverlay(QWidget):
-    """Shared VSync flattened overlay base: end-to-end repaint/DWM-flush timing & subpixel phase setup."""
+    """Shared VSync flattened overlay base: end-to-end repaint/flush timing & subpixel phase setup."""
 
-    def __init__(self, parent: QWidget, hub: _VsyncHub) -> None:
+    def __init__(self, parent: QWidget, hub: _VsyncDriverBase) -> None:
         super().__init__(parent)
         self._hub = hub
         self._active = self._paintProbed = self._inRepaint = self._hadMiss = False
         self._bg: QColor | None = None
         self._bgKey: tuple[Any, ...] = ()
+        self._winId = 0
         self._paintMs, self._flushMs, self._lastPaintMs = 2.0, 0.0, 0.0
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.hide()
 
     def _resetPaintTiming(self) -> None:
-        self._paintMs, self._flushMs, self._paintProbed = 2.0, 0.0, False
+        self._paintMs, self._flushMs, self._paintProbed, self._winId = 2.0, 0.0, False, 0
+
+    def _refreshWinId(self) -> int:
+        tlw = self.window()
+        handle = tlw.windowHandle() if tlw is not None else None
+        self._winId = id(handle) if handle is not None else 0
+        return self._winId
 
     def _schedulePaint(self) -> None:
-        if not (_USE_SYNC_REPAINT and sys.platform == "win32") or self._paintMs >= self._hub.frameBudgetMsFor(self) * 0.65:
+        if not _USE_SYNC_REPAINT or self._paintMs >= self._hub.frameBudgetMsForId(self._winId) * 0.65:
             self.update()
             return
         self._hadMiss, self._inRepaint, self._lastPaintMs = False, True, -1.0
@@ -1369,7 +1376,7 @@ class _VsyncOverlay(QWidget):
 class _FlattenScrollLayer(_VsyncOverlay):
     """Subpixel-phase-locked flattening layer: eliminates fractional-DPI (fx,fy) drift & tile-seam tears."""
 
-    def __init__(self, area: ScrollArea, hub: _VsyncHub) -> None:
+    def __init__(self, area: ScrollArea, hub: _VsyncDriverBase) -> None:
         super().__init__(area, hub)
         self._area, self._viewport = area, area.viewport()
         self._bar, self._native = area._smoothBar, area.verticalScrollBar()
@@ -1399,7 +1406,7 @@ class _FlattenScrollLayer(_VsyncOverlay):
             self._onBarPress, self._onBarMove, self._onBarRelease,
         )
 
-        self._hadFastSlot = sys.platform == "win32" and isinstance(area, FastScrollArea)
+        self._hadFastSlot = _IS_WIN32 and isinstance(area, FastScrollArea)
         if self._hadFastSlot:
             self._bar.valueChanged.disconnect(area._onScrollValueChanged)
             self._bar.valueChanged.connect(self._native.setValue)
@@ -1526,22 +1533,15 @@ class _FlattenScrollLayer(_VsyncOverlay):
                 lbl for lbl in (*(getattr(sample, f"{f.name}Label") for f in sample.infoFields), sample.statusLabel)
                 if not lbl.isHidden() and lbl.width() > 0
             ]
-            visSampleBtns = [
-                b for spec in sample.buttons
-                if (b := getattr(sample, f"{spec.name}Button", None)) is not None and not b.isHidden() and b.width() > 0
-            ]
-            if (hs := sample.hBoxLayout.spacing()) >= 0:
-                hSpace = hs
-            elif len(visSampleBtns) >= 2:
-                hSpace = max(0, visSampleBtns[1].x() - (visSampleBtns[0].x() + visSampleBtns[0].width()))
-            else:
-                hSpace = _resolveLayoutSpacing(sample.hBoxLayout, sample, ct.ToolButton, ct.ToolButton, hor, 10 if isMd3 else 6)
-            if (is_ := infoLayout.spacing()) >= 0:
-                infoSpace = is_
-            elif len(visInfoLbls) >= 2:
-                infoSpace = max(0, visInfoLbls[1].x() - (visInfoLbls[0].x() + visInfoLbls[0].width()))
-            else:
-                infoSpace = _resolveLayoutSpacing(infoLayout, sample, ct.Label, ct.Label, hor, 10 if isMd3 else 6)
+            visSampleBtns: list[QWidget] = []
+            for spec in sample.buttons:
+                if (b := getattr(sample, f"{spec.name}Button", None)) is not None and not b.isHidden() and b.width() > 0:
+                    visSampleBtns.append(b)
+                    bcls = _buttonMeta(spec.buttonType)[0]
+                    if bcls not in btnSizes:
+                        btnSizes[bcls] = (b.width(), b.height(), b.y())
+            hSpace = _measureSpacing(sample.hBoxLayout, sample, visSampleBtns, ct.ToolButton, 10 if isMd3 else 6)
+            infoSpace = _measureSpacing(infoLayout, sample, visInfoLbls, ct.Label, 10 if isMd3 else 6)
             if visSampleBtns and nl.width() > 0:
                 contentRightGap = max(0, visSampleBtns[0].x() - (nl.x() + nl.width()))
             else:
@@ -1559,14 +1559,16 @@ class _FlattenScrollLayer(_VsyncOverlay):
                     sample.statusLabel.font(),
                 )
             )
-            for c in liveCards.values():
-                if isValid(c) and c.width() > 0:
-                    for spec in c.buttons:
-                        bcls = _buttonMeta(spec.buttonType)[0]
-                        if bcls not in btnSizes and (b := getattr(c, f"{spec.name}Button", None)) is not None and not b.isHidden() and b.width() > 0:
-                            btnSizes[bcls] = (b.width(), b.height(), b.y())
-                    if len(btnSizes) >= 3:
-                        break
+            if len(btnSizes) < 3:
+                for c in liveCards.values():
+                    if c is not sample and isValid(c) and c.width() > 0:
+                        for spec in c.buttons:
+                            bcls = _buttonMeta(spec.buttonType)[0]
+                            if bcls not in btnSizes and (b := getattr(c, f"{spec.name}Button", None)) is not None and not b.isHidden() and b.width() > 0:
+                                btnSizes[bcls] = (b.width(), b.height(), b.y())
+                        if len(btnSizes) >= 3:
+                            break
+            titleFm, bodyFm = QFontMetrics(titleFont), QFontMetrics(bodyFont)
             self._metricsFromSample = True
         else:
             titleFont = getFont(14, QFont.Weight.Medium if isMd3 else QFont.Weight.DemiBold)
@@ -1586,7 +1588,7 @@ class _FlattenScrollLayer(_VsyncOverlay):
         self._taskMetrics = (
             hMargin, rMargin, hSpace, infoSpace, contentRightGap, iconX, iconY, textX, nameY, nameH, infoY, infoH,
             (nameH - 16) // 2, (infoH - 16) // 2, titleFont, bodyFont,
-            QFontMetrics(titleFont), QFontMetrics(bodyFont),
+            titleFm, bodyFm,
             btnSizes, accent, QPen(QColor(0, 0, 0, 20 if dark else 15), 1.0),
             QColor(200, 170, 100) if dark else QColor(200, 160, 80),
             QPen(accent, 2.0) if selMode else None,
@@ -1669,7 +1671,7 @@ class _FlattenScrollLayer(_VsyncOverlay):
                     p.drawRoundedRect(QRectF(PAGE_MARGIN + hMargin, cy + (rowH - 20) // 2, 20.0, 20.0), 4.0, 4.0)
 
                 outPath = task.outputPath
-                p.drawPixmap(iconX, cy + iconY, 48, 48, _cachedTaskIconPixmap(outPath, task.isOutputFolder, dpr))
+                p.drawPixmap(iconX, cy + iconY, 48, 48, _cachedTaskIconPixmap(outPath, task.isOutputFolder, dpr, dark=dark))
                 progress, speed, received = task.currentSnapshot()
                 isDone = st == TaskStatus.COMPLETED
                 isMissing = isDone and task.hasOutputFile and not _existsCached(outPath, now)
@@ -1803,6 +1805,7 @@ class _FlattenScrollLayer(_VsyncOverlay):
         self._bar.raise_()
         self._area.setUpdatesEnabled(True)
         self.update()
+        self._refreshWinId()
         self._hub.register(self._tick, self._area)
 
     def _settle(self, finalY: int) -> None:
@@ -1831,10 +1834,10 @@ class _FlattenScrollLayer(_VsyncOverlay):
 
     def eventFilter(self, obj: QObject, ev: QEvent) -> bool:
         et = ev.type()
-        if et == QEvent.Type.Wheel and obj is self._viewport:
+        if et == _EVT_WHEEL and obj is self._viewport:
             mode, dy = _classifyWheel(ev)
             if mode == "ignore":
-                if sys.platform == "darwin" and self._active:
+                if _IS_DARWIN and self._active:
                     ev.accept()
                     return True
                 return False
@@ -1843,7 +1846,7 @@ class _FlattenScrollLayer(_VsyncOverlay):
                 phase = ev.phase()
                 if phase == Qt.ScrollPhase.ScrollEnd:
                     if self._active:
-                        if sys.platform == "darwin":
+                        if _IS_DARWIN:
                             self._phaseSettle.start(60)
                         else:
                             self.stop()
@@ -1852,21 +1855,19 @@ class _FlattenScrollLayer(_VsyncOverlay):
                     return False
                 if dy == 0:
                     if phase == Qt.ScrollPhase.ScrollBegin:
-                        self._phaseSettle.stop()
                         if self._active:
-                            self._directMode = True
-                            self._target = self._y
+                            self._directMode, self._target = True, self._y
+                            self._phaseSettle.start(500)
                             ev.accept()
                             return True
+                        self._phaseSettle.stop()
                     return False
                 if mx <= 0.0:
                     return False
                 cur = self._target if self._active else float(self._native.value())
                 if (dy > 0 and cur <= 0.0) or (dy < 0 and cur >= mx):
                     if self._active:
-                        self._phaseSettle.stop()
-                        if phase == Qt.ScrollPhase.NoScrollPhase:
-                            self._phaseSettle.start(80)
+                        self._phaseSettle.start(80 if phase == Qt.ScrollPhase.NoScrollPhase else (120 if phase == Qt.ScrollPhase.ScrollMomentum else 500))
                         ev.accept()
                         return True
                     return False
@@ -1887,12 +1888,15 @@ class _FlattenScrollLayer(_VsyncOverlay):
                 self.engage(newTarget, direct=False)
             ev.accept()
             return True
-        if et in (QEvent.Type.Resize, _DPR_CHANGE_EVENT) or (et == QEvent.Type.Hide and obj is self._area):
-            self.stop()
-            self._clearCache()
-            if et in (QEvent.Type.Resize, _DPR_CHANGE_EVENT):
+        if obj is self._area:
+            if et in _RESIZE_OR_DPR:
+                self.stop()
+                self._clearCache()
                 self._bgKey = ()
                 self._resetPaintTiming()
+            elif et == _EVT_HIDE:
+                self.stop()
+                self._clearCache()
         return False
 
     def _onBarPress(self, e: Any) -> None:
@@ -2005,7 +2009,7 @@ class _FlattenScrollLayer(_VsyncOverlay):
                 p.fillRect(0, bottomY, math.ceil(self.width() * dpr + fx) + 1, hPx - bottomY, bg)
         self._hadMiss = hadMiss
         ms = self._recordInteriorPaint(t0)
-        if not hadMiss and self._prebakeIdx is None and ms < self._hub.frameBudgetMsFor(self) * 0.55:
+        if not hadMiss and self._prebakeIdx is None and ms < self._hub.frameBudgetMsForId(self._winId) * 0.55:
             nxt = (last + 1) if self._dir > 0 else (first - 1)
             if 0 <= nxt <= maxTile and nxt not in self._tiles:
                 self._prebakeIdx = nxt
@@ -2030,9 +2034,9 @@ class _FlattenScrollLayer(_VsyncOverlay):
 
 
 class _PageTransitionLayer(_VsyncOverlay):
-    """DwmFlush VSync flattened page transition: exact PopUpAniStackedWidget OutQuad slide at 160 Hz, 0 MiB idle RAM."""
+    """VSync-paced flattened page transition: exact PopUpAniStackedWidget OutQuad slide, 0 MiB idle RAM."""
 
-    def __init__(self, view: PopUpAniStackedWidget, hub: _VsyncHub) -> None:
+    def __init__(self, view: PopUpAniStackedWidget, hub: _VsyncDriverBase) -> None:
         super().__init__(view, hub)
         self._view = view
         self._snap: QPixmap | None = None
@@ -2130,6 +2134,7 @@ class _PageTransitionLayer(_VsyncOverlay):
             view.setUpdatesEnabled(True)
 
         self._t0 = time.perf_counter()
+        self._refreshWinId()
         self._hub.register(self._tick, view)
         self.update()
         view.aniStart.emit()
@@ -2199,12 +2204,12 @@ class _PageTransitionLayer(_VsyncOverlay):
 
     def eventFilter(self, obj: QObject, ev: QEvent) -> bool:
         et = ev.type()
-        if et in (QEvent.Type.Resize, _DPR_CHANGE_EVENT):
+        if et in _RESIZE_OR_DPR:
             self._resetPaintTiming()
             if et == _DPR_CHANGE_EVENT:
                 self._bgKey = ()
                 self._cornerCache.clear()
-        if self._active and et in (QEvent.Type.Resize, QEvent.Type.Hide, _DPR_CHANGE_EVENT):
+        if self._active and et in _TRANS_STOP_EVTS:
             self.finish()
         return False
 
@@ -2218,9 +2223,9 @@ class _PageTransitionLayer(_VsyncOverlay):
 
 
 class _VsyncListScroll(QObject):
-    """Lightweight DwmFlush VSync wheel scroller for ListWidget (e.g. SettingGroupNav when window is compact)."""
+    """Lightweight VSync wheel scroller for ListWidget (e.g. SettingGroupNav when window is compact)."""
 
-    def __init__(self, view: QListWidget, hub: _VsyncHub) -> None:
+    def __init__(self, view: QListWidget, hub: _VsyncDriverBase) -> None:
         super().__init__(view)
         self._view, self._viewport, self._bar, self._hub = view, view.viewport(), view.verticalScrollBar(), hub
         self._y = self._target = self._lastNow = 0.0
@@ -2250,7 +2255,7 @@ class _VsyncListScroll(QObject):
 
     def eventFilter(self, obj: QObject, ev: QEvent) -> bool:
         et = ev.type()
-        if et == QEvent.Type.Wheel and obj is self._viewport:
+        if et == _EVT_WHEEL and obj is self._viewport:
             mode, dy = _classifyWheel(ev)
             if mode == "ignore":
                 return False
@@ -2277,7 +2282,7 @@ class _VsyncListScroll(QObject):
                     self._hub.register(self._tick, self._view)
             ev.accept()
             return True
-        if et in (QEvent.Type.Hide, QEvent.Type.MouseButtonPress) and self._active:
+        if self._active and et in _LIST_STOP_EVTS:
             self._stop()
         return False
 
@@ -2294,7 +2299,7 @@ class _ScrollHook(QObject):
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
-        self._hub = _VsyncHub(self)
+        self._hub = _createVsyncHub(self)
         self._layers: dict[int, _FlattenScrollLayer] = {}
         self._lists: dict[int, _VsyncListScroll] = {}
         self._transitions: dict[int, _PageTransitionLayer] = {}
@@ -2304,6 +2309,7 @@ class _ScrollHook(QObject):
             (PopUpAniStackedWidget, self._transitions, _PageTransitionLayer),
         )
         self._boundWindows: dict[int, Any] = {}
+        self._attachedWatch: dict[int, tuple[QWidget, Callable[..., None]]] = {}
         self._origTaskCardIconProvider: Any = None
 
     def install(self) -> None:
@@ -2313,28 +2319,38 @@ class _ScrollHook(QObject):
         app.installEventFilter(self)
         app.aboutToQuit.connect(self._hub.shutdown)
         for win in app.topLevelWidgets():
-            self._attachWidgetTree(win)
+            if win.windowType() not in _POPUP_WIN_TYPES:
+                self._attachWidgetTree(win)
 
     def uninstall(self) -> None:
-        global _BTN_THEME
+        global _BTN_THEME, _PIXMAP_THEME
         if self._origTaskCardIconProvider is not None:
             _tc.QFileIconProvider, self._origTaskCardIconProvider = self._origTaskCardIconProvider, None
         for cache in (_PIXMAP_CACHE, _FLUENT_CACHE, _BTN_CACHE, _EXISTS_CACHE, _CARD_SPEC_CACHE):
             cache.clear()
-        _BTN_THEME = None
+        if not _IS_WIN32 and not _IS_DARWIN:
+            _LINUX_MIME_KEY_CACHE.clear()
+        _BTN_THEME = _PIXMAP_THEME = None
         app = QApplication.instance()
         app.removeEventFilter(self)
         with suppress(RuntimeError):
             app.aboutToQuit.disconnect(self._hub.shutdown)
         self._hub.shutdown()
-        for handle, slot, boundScreen, rateSlot in list(self._boundWindows.values()):
+        for handle, slot, boundScreen, rateSlot, destroySlot in list(self._boundWindows.values()):
             if isValid(handle):
                 with suppress(RuntimeError):
                     handle.screenChanged.disconnect(slot)
+                with suppress(RuntimeError):
+                    handle.destroyed.disconnect(destroySlot)
             if boundScreen[0] is not None and isValid(boundScreen[0]):
                 with suppress(RuntimeError):
                     boundScreen[0].refreshRateChanged.disconnect(rateSlot)
         self._boundWindows.clear()
+        for widget, destroySlot in list(self._attachedWatch.values()):
+            if isValid(widget):
+                with suppress(RuntimeError):
+                    widget.destroyed.disconnect(destroySlot)
+        self._attachedWatch.clear()
         for _, store, _ in self._specs:
             for ctrl in list(store.values()):
                 if isValid(ctrl):
@@ -2343,14 +2359,23 @@ class _ScrollHook(QObject):
 
     def eventFilter(self, obj: QObject, ev: QEvent) -> bool:
         et = ev.type()
-        if et == QEvent.Type.Show and isinstance(obj, QWidget):
-            if obj.isWindow() or isinstance(obj, (ScrollArea, QListWidget, PopUpAniStackedWidget)):
-                self._attachWidgetTree(obj)
-        elif et == QEvent.Type.MouseButtonPress and isinstance(obj, QWidget):
-            for trans in list(self._transitions.values()):
+        if (et != _EVT_SHOW and et != _EVT_MOUSE_PRESS) or not isinstance(obj, QWidget):
+            return False
+        if et == _EVT_SHOW:
+            if obj.isWindow():
+                if obj.windowType() not in _POPUP_WIN_TYPES:
+                    self._attachWidgetTree(obj)
+            elif isinstance(obj, _ATTACH_WIDGET_TYPES):
+                wid = id(obj)
+                if wid not in self._layers and wid not in self._lists and wid not in self._transitions:
+                    self._attachWidgetTree(obj)
+            return False
+        if self._transitions:
+            for trans in tuple(self._transitions.values()):
                 if trans._active and (obj is trans._view or trans._view.isAncestorOf(obj)):
                     trans.finish()
-            for layer in list(self._layers.values()):
+        if self._layers:
+            for layer in tuple(self._layers.values()):
                 if obj is layer._bar or layer._bar.isAncestorOf(obj):
                     continue
                 if layer._active and not layer._dragging:
@@ -2364,7 +2389,13 @@ class _ScrollHook(QObject):
         if wid in store or (cls is _VsyncListScroll and not hasattr(widget, "scrollDelegate")):
             return
         store[wid] = cls(widget, self._hub)
-        widget.destroyed.connect(lambda *_, s=store, k=wid: s.pop(k, None))
+
+        def _onDestroyed(*_args: Any, _s: dict[int, Any] = store, _k: int = wid) -> None:
+            self._attachedWatch.pop(_k, None)
+            _s.pop(_k, None)
+
+        self._attachedWatch[wid] = (widget, _onDestroyed)
+        widget.destroyed.connect(_onDestroyed)
 
     def _attachWidgetTree(self, widget: QWidget) -> None:
         if widget.isWindow():
@@ -2384,7 +2415,7 @@ class _ScrollHook(QObject):
         def _onRate(hz: float) -> None:
             if not hz or hz <= 1.0:
                 return
-            if sys.platform == "win32":
+            if _IS_WIN32:
                 from app.platform.windows import setAnimationFrameRate
                 setAnimationFrameRate(hz)
             self._hub.setWindowRefreshRate(handle, hz)
@@ -2408,7 +2439,7 @@ class _ScrollHook(QObject):
             boundScreen[0] = None
             self._hub.removeWindow(hid)
 
-        self._boundWindows[hid] = (handle, _onScreen, boundScreen, _onRate)
+        self._boundWindows[hid] = (handle, _onScreen, boundScreen, _onRate, _onDestroyed)
         _onScreen(handle.screen())
         handle.screenChanged.connect(_onScreen)
         handle.destroyed.connect(_onDestroyed)
@@ -2437,5 +2468,5 @@ class VsyncScrollPack(FeaturePack):
 
     async def deactivate(self) -> None:
         if self._hook is not None:
-            self._hook._hub.shutdown()
+            self._hook._hub.requestStop()
         self._services.coroutineRunner.post(self._uninstall)
